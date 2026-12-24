@@ -1,0 +1,6 @@
+streamlit
+torch
+torchvision
+grad-cam
+Pillow
+numpy
