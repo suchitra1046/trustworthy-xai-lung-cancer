@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from torchvision import models, transforms
-from pytorch_grad_cam import GradCAM
+from pytorch_grad_cam import GradCAM, GradCAMPlusPlus, LayerCAM
 from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 from pytorch_grad_cam.utils.image import show_cam_on_image
 
@@ -226,7 +226,7 @@ components.html(
     width=0,
 )
 
-# 2. Clean, restrained clinical UI
+# 2. Clean clinical UI CSS
 st.markdown(
     """
     <style>
@@ -255,7 +255,7 @@ st.markdown(
     .brand span { font-weight: 400; color: #8b949e; margin-left: 10px; font-size: 13px; }
     .badge {
         font-size: 11px; color: #8b949e; border: 1px solid #30363d;
-        border-radius: 6px; padding: 3px 8px; background: rgba(22, 27, 34, 0.8);
+        border-radius: 6px; padding: 3px 8px; background: rgba(22, 27, 34, 0.85);
     }
     .page-title {
         font-size: 28px; font-weight: 600; color: #f0f6fc;
@@ -266,10 +266,10 @@ st.markdown(
         margin-bottom: 18px; max-width: 580px;
     }
     .panel {
-        background: rgba(18, 22, 29, 0.88);
+        background: rgba(13, 17, 23, 0.92);
         border: 1px solid #262c36;
         border-radius: 10px;
-        padding: 18px 20px;
+        padding: 16px 18px;
         margin-bottom: 14px;
     }
     .panel-label {
@@ -277,7 +277,7 @@ st.markdown(
         letter-spacing: 0.06em; color: #8b949e; margin-bottom: 6px;
     }
     .result-title { font-size: 22px; font-weight: 600; color: #f0f6fc; margin: 0 0 6px 0; }
-    .body-text { font-size: 13.5px; color: #c9d1d9; line-height: 1.55; margin: 0 0 10px 0; }
+    .body-text { font-size: 13.5px; color: #c9d1d9; line-height: 1.55; margin: 0 0 8px 0; }
     .body-text:last-child { margin-bottom: 0; }
     .metric-row {
         display: flex; justify-content: space-between;
@@ -288,7 +288,7 @@ st.markdown(
     .m-val { color: #e6edf3; font-weight: 600; }
     .m-warn { color: #f87171; font-weight: 600; }
     .note-box {
-        background: rgba(30, 27, 20, 0.88);
+        background: rgba(30, 27, 20, 0.92);
         border: 1px solid #5c4b1e;
         border-radius: 8px;
         padding: 12px 14px;
@@ -297,8 +297,18 @@ st.markdown(
         line-height: 1.5;
         margin-top: 10px;
     }
+    .flag-box {
+        background: rgba(45, 22, 24, 0.92);
+        border: 1px solid #8a3038;
+        border-radius: 8px;
+        padding: 10px 14px;
+        font-size: 12.5px;
+        color: #ffb3b8;
+        line-height: 1.5;
+        margin-top: 8px;
+    }
     div[data-testid="stFileUploader"] {
-        background: rgba(18, 22, 29, 0.88);
+        background: rgba(13, 17, 23, 0.90);
         border: 1px dashed #30363d;
         border-radius: 10px;
         padding: 8px;
@@ -312,7 +322,7 @@ st.markdown(
     """
     <div class="topbar">
         <div class="brand">Lung CT Review Tool <span>REVA University Final Year Project</span></div>
-        <div class="badge">Research Prototype &bull; LIDC-IDRI Models v2 &amp; v3</div>
+        <div class="badge">Research Prototype &bull; Dual XAI (v2 + v3)</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -384,8 +394,20 @@ def load_models():
     return m2.to(device), (m3.to(device) if m3 is not None else None)
 
 
+def build_cam(model, method_name):
+    target_layers = [model.layer4[-1]]
+    if method_name == "Grad-CAM++":
+        return GradCAMPlusPlus(model=model, target_layers=target_layers)
+    if method_name == "LayerCAM":
+        return LayerCAM(model=model, target_layers=target_layers)
+    return GradCAM(model=model, target_layers=target_layers)
+
+
+def temp_scaled_probs(logits, temperature=2.0):
+    return F.softmax(logits / temperature, dim=0).cpu().numpy()
+
+
 model_v2, model_v3 = load_models()
-cam_engine = GradCAM(model=model_v2, target_layers=[model_v2.layer4[-1]])
 
 preprocess = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -396,17 +418,20 @@ preprocess = transforms.Compose([
 left_col, right_col = st.columns([1.25, 1.0], gap="large")
 pred_idx = None
 probs = None
+cal_probs = None
 malig_idx = None
 malig_probs = None
+cal_malig_probs = None
+ran_v3 = False
 
 with left_col:
     st.markdown(
         """
         <div class="page-title">Single-Slice Lung CT Check</div>
         <div class="page-sub">
-            Upload one 2D axial lung CT image (PNG or JPG). This tool runs two ResNet-18 models trained
-            on LIDC-IDRI: <b>v2</b> estimates nodule count and <b>v3</b> estimates benign vs. malignant
-            suspicion, with a Grad-CAM heatmap.
+            Upload one 2D axial lung CT image (PNG or JPG). Runs both ResNet-18 models trained
+            on LIDC-IDRI: <b>v2</b> (nodule count) and <b>v3</b> (benign vs. malignant suspicion),
+            with side-by-side explainability heatmaps.
         </div>
         """,
         unsafe_allow_html=True,
@@ -414,32 +439,68 @@ with left_col:
 
     uploaded = st.file_uploader("Upload 2D CT Slice (PNG or JPG)", type=["png", "jpg", "jpeg"])
 
+    ctrl1, ctrl2 = st.columns(2)
+    with ctrl1:
+        cam_method = st.selectbox(
+            "Explainability method",
+            ["Grad-CAM++", "LayerCAM", "Grad-CAM"],
+            index=0,
+            help="Grad-CAM++ and LayerCAM typically highlight tighter nodule regions than standard Grad-CAM.",
+        )
+    with ctrl2:
+        force_v3 = st.checkbox(
+            "Run malignancy check (v3) even if v2 says No Nodule",
+            value=False,
+        )
+
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
-        with st.spinner("Running models and computing Grad-CAM..."):
+        with st.spinner(f"Running v2, v3, and {cam_method}..."):
             img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
             img_np = np.array(img_pil, dtype=np.float32) / 255.0
             tensor = preprocess(img_pil).unsqueeze(0).to(device)
 
             with torch.no_grad():
-                probs = F.softmax(model_v2(tensor), dim=1)[0].cpu().numpy()
+                logits_v2 = model_v2(tensor)[0]
+                probs = F.softmax(logits_v2, dim=0).cpu().numpy()
+                cal_probs = temp_scaled_probs(logits_v2, temperature=2.0)
                 pred_idx = int(np.argmax(probs))
 
-                if model_v3 is not None:
-                    malig_probs = F.softmax(model_v3(tensor), dim=1)[0].cpu().numpy()
+                ran_v3 = (model_v3 is not None) and (pred_idx > 0 or force_v3)
+                if ran_v3:
+                    logits_v3 = model_v3(tensor)[0]
+                    malig_probs = F.softmax(logits_v3, dim=0).cpu().numpy()
+                    cal_malig_probs = temp_scaled_probs(logits_v3, temperature=2.0)
                     malig_idx = int(np.argmax(malig_probs))
 
-            grayscale_cam = cam_engine(
+            cam_v2 = build_cam(model_v2, cam_method)(
                 input_tensor=tensor,
                 targets=[ClassifierOutputTarget(pred_idx)],
             )[0]
-            overlay = show_cam_on_image(img_np, grayscale_cam, use_rgb=True)
+            overlay_v2 = show_cam_on_image(img_np, cam_v2, use_rgb=True)
 
-        c1, c2 = st.columns(2)
-        with c1:
-            st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
-        with c2:
-            st.image(overlay, caption="Grad-CAM heatmap (red = highest model weight)", use_container_width=True)
+            overlay_v3 = None
+            if ran_v3 and malig_idx is not None:
+                cam_v3 = build_cam(model_v3, cam_method)(
+                    input_tensor=tensor,
+                    targets=[ClassifierOutputTarget(malig_idx)],
+                )[0]
+                overlay_v3 = show_cam_on_image(img_np, cam_v3, use_rgb=True)
+
+        if overlay_v3 is not None:
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
+            with c2:
+                st.image(overlay_v2, caption=f"v2 Nodule Count ({cam_method})", use_container_width=True)
+            with c3:
+                st.image(overlay_v3, caption=f"v3 Malignancy ({cam_method})", use_container_width=True)
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
+            with c2:
+                st.image(overlay_v2, caption=f"v2 Nodule Count ({cam_method})", use_container_width=True)
     else:
         st.markdown(
             """
@@ -448,7 +509,7 @@ with left_col:
                 <p class="body-text">
                     • This tool expects a <b>single 2D axial lung CT slice</b>, not a chest X-ray or a PDF report.<br>
                     • Standard hospital CT files are <code>.dcm</code> (DICOM); you will need a PNG or JPG export of one slice to test it here.<br>
-                    • The image is processed in memory to generate the prediction and heatmap.
+                    • Switch between <b>Grad-CAM++</b>, <b>LayerCAM</b>, and <b>Grad-CAM</b> above to compare how focused the heatmaps are.
                 </p>
             </div>
             """,
@@ -458,33 +519,51 @@ with left_col:
 with right_col:
     if pred_idx is not None and probs is not None:
         malig_line = ""
-        if pred_idx > 0 and malig_idx is not None and malig_probs is not None:
+        if ran_v3 and malig_idx is not None and malig_probs is not None:
             malig_line = (
-                f"<p class='body-text' style='margin-top:8px;'>Malignancy model (v3): "
-                f"<b>{malig_labels[malig_idx]}</b> ({malig_probs[malig_idx]*100:.1f}%)</p>"
+                f"<p class='body-text' style='margin-top:6px;'>Malignancy model (v3): "
+                f"<b>{malig_labels[malig_idx]}</b> (raw: {malig_probs[malig_idx]*100:.1f}% "
+                f"| calibrated: {cal_malig_probs[malig_idx]*100:.1f}%)</p>"
             )
         elif pred_idx == 0:
-            malig_line = "<p class='body-text' style='margin-top:8px;'>Malignancy model (v3): <b>Not triggered (no nodule detected)</b></p>"
+            malig_line = (
+                "<p class='body-text' style='margin-top:6px;'>Malignancy model (v3): "
+                "<b>Not triggered</b> (v2 predicted No Nodule — toggle checkbox to override)</p>"
+            )
 
         st.markdown(
             f"""
             <div class="panel">
                 <div class="panel-label">Model Output (Not a Diagnosis)</div>
                 <div class="result-title">{count_labels[pred_idx]}</div>
-                <p class="body-text">Highest probability: <b>{probs[pred_idx]*100:.1f}%</b> &nbsp;|&nbsp;
-                No Nodule: {probs[0]*100:.1f}% &nbsp;|&nbsp; 1 Nodule: {probs[1]*100:.1f}% &nbsp;|&nbsp; Multiple: {probs[2]*100:.1f}%</p>
+                <p class="body-text">v2 confidence: <b>{probs[pred_idx]*100:.1f}% raw</b> "
+                f"({cal_probs[pred_idx]*100:.1f}% temperature-calibrated, T=2.0)</p>
                 {malig_line}
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+        # Reliability / Disagreement Flag
+        flags = []
+        if cal_probs[pred_idx] < 0.60:
+            flags.append("Low calibrated confidence on nodule counting (v2).")
+        if ran_v3 and cal_malig_probs is not None and cal_malig_probs[malig_idx] < 0.65:
+            flags.append("Uncertain malignancy score (v3) — borderline slice.")
+        if pred_idx == 0 and force_v3 and malig_idx == 1:
+            flags.append("Model disagreement: v2 predicted No Nodule, but forced v3 flagged High Suspicion.")
+        if flags:
+            st.markdown(
+                "<div class='flag-box'><b>⚠ Needs Human Review:</b> " + " ".join(flags) + "</div>",
+                unsafe_allow_html=True,
+            )
     else:
         st.markdown(
             """
             <div class="panel">
                 <div class="panel-label">Status</div>
                 <div class="result-title">No scan uploaded</div>
-                <p class="body-text">Upload a 2D CT slice on the left to view the prediction, malignancy estimate, and patient/doctor notes.</p>
+                <p class="body-text">Upload a 2D CT slice on the left to view dual-model predictions, side-by-side heatmaps, and reliability checks.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -522,20 +601,20 @@ with right_col:
     with tab_doctor:
         if probs is not None:
             st.markdown(
-                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Nodule Count Probabilities (v2)</div>',
+                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Nodule Count Probabilities (v2) — Raw vs. Calibrated (T=2.0)</div>',
                 unsafe_allow_html=True,
             )
             for i, name in enumerate(count_labels):
-                st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}%")
+                st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}% raw  |  {cal_probs[i]*100:.1f}% cal.")
             st.markdown("</div>", unsafe_allow_html=True)
 
-        if malig_probs is not None:
+        if ran_v3 and malig_probs is not None:
             st.markdown(
-                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Malignancy Suspicion Probabilities (v3)</div>',
+                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Malignancy Suspicion Probabilities (v3) — Raw vs. Calibrated (T=2.0)</div>',
                 unsafe_allow_html=True,
             )
             for i, name in enumerate(malig_labels):
-                st.progress(float(malig_probs[i]), text=f"{name}: {malig_probs[i]*100:.1f}%")
+                st.progress(float(malig_probs[i]), text=f"{name}: {malig_probs[i]*100:.1f}% raw  |  {cal_malig_probs[i]*100:.1f}% cal.")
             st.markdown("</div>", unsafe_allow_html=True)
 
         st.markdown(
@@ -544,6 +623,7 @@ with right_col:
                 <div class="panel-label">LIDC-IDRI Validation Metrics</div>
                 <div class="metric-row"><span class="m-label">v2 Nodule Count (n=204 test)</span><span class="m-val">49.02% Accuracy</span></div>
                 <div class="metric-row"><span class="m-label">v3 Malignancy (n=196 val/test)</span><span class="m-val">69.90% Best Val Acc (Epoch 3)</span></div>
+                <div class="metric-row"><span class="m-label">v3 Class Balance (Train + Val/Test)</span><span class="m-val">554 Low / 293 High Suspicion</span></div>
                 <div class="metric-row"><span class="m-label">v2 Faithfulness — Insertion / Deletion AUC</span><span class="m-val">0.7439 / 0.4643</span></div>
                 <div class="metric-row"><span class="m-label">v2 Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
                 <div class="metric-row"><span class="m-label">v2 Localization — IoU / Pointing Game</span><span class="m-warn">0.0015 / 0.0000</span></div>
@@ -557,8 +637,9 @@ with right_col:
         <div class="note-box">
             <b>Limitations:</b> This is a student research prototype, not a clinical device.
             Grad-CAM localization on v2 is poor (Pointing Game 0.0), and v3 is trained on 847 imbalanced
-            LIDC-IDRI slices (554 low vs. 293 high suspicion). Do not use this output to make medical
-            decisions; always rely on a radiologist reading the full 3D DICOM study.
+            LIDC-IDRI slices (554 low vs. 293 high suspicion). Temperature scaling (T=2.0) is applied
+            only as a heuristic to soften overconfident softmax scores. Do not use this output for
+            medical decisions; always rely on a radiologist reading the full 3D DICOM study.
         </div>
         """,
         unsafe_allow_html=True,
