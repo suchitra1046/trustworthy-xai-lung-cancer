@@ -18,7 +18,7 @@ st.set_page_config(
     layout="wide",
 )
 
-# 1. Subtle, realistic anatomical 3D lung background (matte CT-volume aesthetic)
+# 1. 3D Rotating Translucent Blue Body Silhouette with Orange Lungs inside
 components.html(
     """
     <!DOCTYPE html>
@@ -42,7 +42,7 @@ components.html(
         bgCanvas.style.height = '100vh';
         bgCanvas.style.zIndex = '-1';
         bgCanvas.style.pointerEvents = 'none';
-        bgCanvas.style.background = '#0b0e14';
+        bgCanvas.style.background = '#090d16';
 
         const hostDoc = window.parent ? window.parent.document : document;
         const old = hostDoc.getElementById('lung-3d-bg');
@@ -56,80 +56,127 @@ components.html(
 
         const scene = new THREE.Scene();
         const camera = new THREE.PerspectiveCamera(
-          38,
+          36,
           window.parent.innerWidth / window.parent.innerHeight,
           0.1,
           100
         );
-        camera.position.set(0, 0.25, 10.5);
+        camera.position.set(0, 0.4, 11.5);
 
-        // Soft, realistic CT-scan lighting (neutral clinical tones, no neon)
-        scene.add(new THREE.AmbientLight(0x94a3b8, 0.55));
-        const keyLight = new THREE.DirectionalLight(0xe2e8f0, 0.9);
-        keyLight.position.set(-4, 5, 6);
+        // Medical workspace lighting
+        scene.add(new THREE.AmbientLight(0x1e293b, 0.75));
+        const keyLight = new THREE.DirectionalLight(0xfff5ea, 1.2);
+        keyLight.position.set(-3, 6, 7);
         scene.add(keyLight);
 
-        const fillLight = new THREE.DirectionalLight(0x64748b, 0.6);
-        fillLight.position.set(5, -2, -3);
-        scene.add(fillLight);
+        const blueRimLight = new THREE.DirectionalLight(0x38bdf8, 1.5);
+        blueRimLight.position.set(6, -2, 2);
+        scene.add(blueRimLight);
 
-        const lungGroup = new THREE.Group();
-        lungGroup.position.set(2.2, -0.15, -0.5);
-        scene.add(lungGroup);
+        const orangeFillLight = new THREE.DirectionalLight(0xea580c, 0.8);
+        orangeFillLight.position.set(-6, -2, -2);
+        scene.add(orangeFillLight);
 
-        // Matte translucent parenchyma material (looks like a real 3D CT surface rendering)
-        const lobeMat = new THREE.MeshStandardMaterial({
-          color: 0x64748b,
-          roughness: 0.72,
-          metalness: 0.05,
+        const modelGroup = new THREE.Group();
+        modelGroup.position.set(2.4, -0.2, -0.5);
+        scene.add(modelGroup);
+
+        // Materials
+        // Translucent Deep Blue Body / Torso Shell
+        const bodyMat = new THREE.MeshPhysicalMaterial({
+          color: 0x1d4ed8,
+          emissive: 0x091e42,
+          emissiveIntensity: 0.5,
+          roughness: 0.35,
+          metalness: 0.1,
           transparent: true,
-          opacity: 0.22,
+          opacity: 0.16,
+          transmission: 0.25,
           side: THREE.DoubleSide,
           depthWrite: false
         });
 
-        // Subtle anatomical contour lines (like CT axial slice planes)
-        const tracheaMat = new THREE.MeshStandardMaterial({
-          color: 0x94a3b8,
-          roughness: 0.6,
-          metalness: 0.05,
+        const bodyWireMat = new THREE.MeshBasicMaterial({
+          color: 0x2563eb,
+          wireframe: true,
           transparent: true,
-          opacity: 0.42
+          opacity: 0.08
+        });
+
+        // Translucent Anatomical Orange Lungs
+        const lungMat = new THREE.MeshPhysicalMaterial({
+          color: 0xf97316,
+          emissive: 0xc2410c,
+          emissiveIntensity: 0.4,
+          roughness: 0.42,
+          metalness: 0.1,
+          transparent: true,
+          opacity: 0.52,
+          side: THREE.DoubleSide,
+          depthWrite: true
         });
 
         const airwayMat = new THREE.MeshStandardMaterial({
-          color: 0xcbd5e1,
-          roughness: 0.55,
+          color: 0xffedd5,
+          roughness: 0.4,
           transparent: true,
-          opacity: 0.32
+          opacity: 0.65
         });
 
-        // Trachea with realistic cartilage rings
+        // 1. Torso / Body Silhouette (Chest cavity)
+        const torsoGroup = new THREE.Group();
+        const torsoGeo = new THREE.CylinderGeometry(1.6, 1.85, 4.8, 36, 18);
+        const tPos = torsoGeo.attributes.position;
+        for (let i = 0; i < tPos.count; i++) {
+          let x = tPos.getX(i);
+          let y = tPos.getY(i);
+          let z = tPos.getZ(i);
+
+          // Flatten front-to-back, widen shoulders/chest
+          z *= 0.62;
+          const widen = 1.0 + Math.sin((y + 2.4) / 4.8 * Math.PI) * 0.32;
+          x *= widen;
+
+          // Neck taper at top
+          if (y > 1.6) {
+            const nt = (2.4 - y) / 0.8;
+            x *= (0.42 + 0.58 * nt);
+            z *= (0.48 + 0.52 * nt);
+          }
+          tPos.setXYZ(i, x, y, z);
+        }
+        torsoGeo.computeVertexNormals();
+        const torsoMesh = new THREE.Mesh(torsoGeo, bodyMat);
+        const torsoWire = new THREE.Mesh(torsoGeo, bodyWireMat);
+        torsoGroup.add(torsoMesh, torsoWire);
+        modelGroup.add(torsoGroup);
+
+        // 2. Trachea & Airway inside (Orange-tinted light airway)
         const trachea = new THREE.Group();
         const tube = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.22, 0.25, 2.3, 24, 1, true),
-          tracheaMat
+          new THREE.CylinderGeometry(0.18, 0.20, 2.0, 18, 1, true),
+          airwayMat
         );
-        tube.position.y = 2.05;
+        tube.position.y = 1.85;
         trachea.add(tube);
 
-        for (let i = 0; i < 14; i++) {
+        for (let i = 0; i < 11; i++) {
           const ring = new THREE.Mesh(
-            new THREE.TorusGeometry(0.235, 0.022, 8, 28, Math.PI * 1.65),
-            tracheaMat
+            new THREE.TorusGeometry(0.195, 0.02, 6, 20, Math.PI * 1.6),
+            airwayMat
           );
           ring.rotation.x = Math.PI / 2;
-          ring.rotation.z = -Math.PI * 0.32;
-          ring.position.y = 0.98 + i * 0.16;
+          ring.rotation.z = -Math.PI * 0.3;
+          ring.position.y = 0.95 + i * 0.15;
           trachea.add(ring);
         }
-        lungGroup.add(trachea);
+        modelGroup.add(trachea);
 
-        // Build anatomically asymmetric left and right lungs
-        function buildLung(side) {
+        // 3. Orange Lung Lobes
+        function buildOrangeLung(side) {
           const g = new THREE.Group();
           const isLeft = side === -1;
-          const geo = new THREE.SphereGeometry(1.5, 40, 40);
+          const geo = new THREE.SphereGeometry(1.35, 36, 36);
           const pos = geo.attributes.position;
 
           for (let i = 0; i < pos.count; i++) {
@@ -137,55 +184,40 @@ components.html(
             let y = pos.getY(i);
             let z = pos.getZ(i);
 
-            // Elongate vertically
-            y *= 1.52;
-            // Taper apex (top), broaden base (bottom)
-            const t = (y + 2.2) / 4.4;
-            const taper = 0.48 + (1 - t) * 0.65;
-            x *= (isLeft ? 0.78 : 0.88) * taper;
-            z *= 0.68 * taper;
+            y *= 1.45;
+            const t = (y + 1.95) / 3.9;
+            const taper = 0.52 + (1 - t) * 0.62;
+            x *= (isLeft ? 0.78 : 0.86) * taper;
+            z *= 0.72 * taper;
 
-            // Flatten diaphragmatic base slightly
-            if (y < -1.5) y = -1.5 + (y + 1.5) * 0.35;
+            if (y < -1.3) y = -1.3 + (y + 1.3) * 0.35;
 
             // Cardiac notch on left lung
-            if (isLeft && x > 0.1 && y < 0.2 && y > -1.8) {
-              x -= 0.35 * Math.sin(((y + 1.8) / 2.0) * Math.PI);
+            if (isLeft && x > 0.05 && y < 0.2 && y > -1.5) {
+              x -= 0.32 * Math.sin(((y + 1.5) / 1.7) * Math.PI);
             }
             pos.setXYZ(i, x, y, z);
           }
           geo.computeVertexNormals();
-          g.add(new THREE.Mesh(geo, lobeMat));
+          g.add(new THREE.Mesh(geo, lungMat));
 
-          // Main bronchus & branching bronchial tree
-          const mainPts = [
-            new THREE.Vector3(-side * 1.25, 0.95, 0),
-            new THREE.Vector3(-side * 0.55, 0.55, 0.02),
-            new THREE.Vector3(0.0, 0.05, 0.05),
-            new THREE.Vector3(side * 0.35, -0.85, -0.05)
+          // Bronchial branches
+          const pts = [
+            new THREE.Vector3(-side * 1.05, 0.85, 0),
+            new THREE.Vector3(-side * 0.45, 0.45, 0.02),
+            new THREE.Vector3(0.0, 0.02, 0.04),
+            new THREE.Vector3(side * 0.3, -0.75, -0.04)
           ];
           g.add(new THREE.Mesh(
-            new THREE.TubeGeometry(new THREE.CatmullRomCurve3(mainPts), 24, 0.068, 10, false),
+            new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 20, 0.055, 8, false),
             airwayMat
           ));
 
-          const branches = [
-            [[ -side * 0.45, 0.45, 0.02 ], [ side * 0.15, 0.85, 0.25 ], [ side * 0.42, 1.15, 0.18 ]],
-            [[ -side * 0.25, 0.32, 0.02 ], [ side * 0.45, 0.15, -0.25 ], [ side * 0.72, -0.05, -0.35 ]],
-            [[ 0.0, 0.02, 0.04 ], [ side * 0.52, -0.45, 0.28 ], [ side * 0.78, -0.92, 0.22 ]],
-            [[ side * 0.18, -0.45, 0.0 ], [ side * 0.32, -1.1, -0.18 ], [ side * 0.48, -1.45, -0.22 ]],
-            [[ side * 0.15, -0.35, 0.0 ], [ -side * 0.18, -1.05, 0.18 ], [ -side * 0.28, -1.42, 0.25 ]]
-          ];
-          branches.forEach(pts => {
-            const c = new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p)));
-            g.add(new THREE.Mesh(new THREE.TubeGeometry(c, 14, 0.024, 8, false), airwayMat));
-          });
-
-          g.position.set(side * 1.46, -0.3, 0);
+          g.position.set(side * 1.25, -0.22, 0);
           return g;
         }
 
-        lungGroup.add(buildLung(-1), buildLung(1));
+        modelGroup.add(buildOrangeLung(-1), buildOrangeLung(1));
 
         window.parent.addEventListener('resize', () => {
           const w = window.parent.innerWidth, h = window.parent.innerHeight;
@@ -194,15 +226,15 @@ components.html(
           renderer.setSize(w, h);
         });
 
-        // Slow, steady anatomical rotation
+        // Rotation & rhythmic breathing animation
         const clock = new THREE.Clock();
         function animate() {
           requestAnimationFrame(animate);
           const t = clock.getElapsedTime();
-          lungGroup.rotation.y = t * 0.22;
-          lungGroup.rotation.x = Math.sin(t * 0.3) * 0.04;
-          const breath = 1.0 + Math.sin(t * 1.1) * 0.015;
-          lungGroup.scale.set(breath, breath, breath);
+          modelGroup.rotation.y = t * 0.25;
+          modelGroup.rotation.x = Math.sin(t * 0.28) * 0.03;
+          const breath = 1.0 + Math.sin(t * 1.2) * 0.016;
+          modelGroup.scale.set(breath, breath, breath);
           renderer.render(scene, camera);
         }
         animate();
@@ -214,7 +246,7 @@ components.html(
     width=0,
 )
 
-# 2. Clean, restrained clinical UI (flat dark charcoal, zero neon/gloss)
+# 2. Clean, restrained clinical UI
 st.markdown(
     """
     <style>
@@ -419,123 +451,4 @@ with left_col:
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
         with st.spinner("Running model and computing Grad-CAM..."):
-            img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
-            img_np = np.array(img_pil, dtype=np.float32) / 255.0
-            tensor = preprocess(img_pil).unsqueeze(0).to(device)
-
-            with torch.no_grad():
-                probs = F.softmax(app_model(tensor), dim=1)[0].cpu().numpy()
-                pred_idx = int(np.argmax(probs))
-
-            grayscale_cam = cam_engine(
-                input_tensor=tensor,
-                targets=[ClassifierOutputTarget(pred_idx)],
-            )[0]
-            overlay = show_cam_on_image(img_np, grayscale_cam, use_rgb=True)
-
-        c1, c2 = st.columns(2)
-        with c1:
-            st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
-        with c2:
-            st.image(overlay, caption="Grad-CAM heatmap (red = highest model weight)", use_container_width=True)
-    else:
-        st.markdown(
-            """
-            <div class="panel" style="margin-top:12px;">
-                <div class="panel-label">Before you upload</div>
-                <p class="body-text">
-                    • This tool expects a <b>single 2D axial lung CT slice</b>, not a chest X-ray or a PDF report.<br>
-                    • Standard hospital CT files are <code>.dcm</code> (DICOM); you will need a PNG or JPG export of one slice to test it here.<br>
-                    • The image is processed in memory to generate the prediction and heatmap.
-                </p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-with right_col:
-    if pred_idx is not None and probs is not None:
-        st.markdown(
-            f"""
-            <div class="panel">
-                <div class="panel-label">Model Output (Not a Diagnosis)</div>
-                <div class="result-title">{class_labels[pred_idx]}</div>
-                <p class="body-text">Highest probability: <b>{probs[pred_idx]*100:.1f}%</b> &nbsp;|&nbsp;
-                No Nodule: {probs[0]*100:.1f}% &nbsp;|&nbsp; 1 Nodule: {probs[1]*100:.1f}% &nbsp;|&nbsp; Multiple: {probs[2]*100:.1f}%</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            """
-            <div class="panel">
-                <div class="panel-label">Status</div>
-                <div class="result-title">No scan uploaded</div>
-                <p class="body-text">Upload a 2D CT slice on the left to view the model's prediction, probabilities, and patient/doctor notes.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    tab_patient, tab_doctor = st.tabs(["Patient Guide", "Clinician & Model Audit"])
-
-    with tab_patient:
-        if pred_idx is not None:
-            info = patient_content[pred_idx]
-            st.markdown(
-                f"""
-                <div class="panel" style="margin-top:8px;">
-                    <div class="panel-label">What this means</div>
-                    <p class="body-text"><b>{info['summary']}</b></p>
-                    <p class="body-text">{info['explain']}</p>
-                    <div class="panel-label" style="margin-top:14px;">Good question to ask your doctor</div>
-                    <p class="body-text">“{info['ask']}”</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                """
-                <div class="panel" style="margin-top:8px;">
-                    <div class="panel-label">Understanding lung CT terms</div>
-                    <p class="body-text"><b>What is a nodule?</b> A small, round spot on the lung seen on a CT scan. Most small nodules are benign scars or past infections rather than cancer.</p>
-                    <p class="body-text"><b>What is the colored heatmap?</b> Red and yellow highlight the regions that influenced the AI's guess. In this research model, the highlight does <i>not</i> reliably point to the exact nodule.</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-    with tab_doctor:
-        if probs is not None:
-            st.markdown('<div class="panel" style="margin-top:8px;"><div class="panel-label">Softmax Probabilities</div>', unsafe_allow_html=True)
-            for i, name in enumerate(class_labels):
-                st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}%")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        st.markdown(
-            """
-            <div class="panel" style="margin-top:8px;">
-                <div class="panel-label">LIDC-IDRI Validation Metrics (Model v2)</div>
-                <div class="metric-row"><span class="m-label">Architecture / Input</span><span class="m-val">ResNet-18 (384×384 RGB)</span></div>
-                <div class="metric-row"><span class="m-label">Test Accuracy (n=204 slices)</span><span class="m-val">49.02%</span></div>
-                <div class="metric-row"><span class="m-label">Faithfulness — Insertion AUC</span><span class="m-val">0.7439</span></div>
-                <div class="metric-row"><span class="m-label">Faithfulness — Deletion AUC</span><span class="m-val">0.4643</span></div>
-                <div class="metric-row"><span class="m-label">Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
-                <div class="metric-row"><span class="m-label">Localization — IoU / Pointing Game</span><span class="m-warn">0.0015 / 0.0000</span></div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    st.markdown(
-        """
-        <div class="note-box">
-            <b>Limitations:</b> This is a student research prototype, not a clinical device.
-            Accuracy on the 3-class test set is 49.02% and Grad-CAM localization is poor (Pointing Game 0.0).
-            Do not use this output to make medical decisions; always rely on a radiologist reading the full 3D DICOM study.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            img_pil = input_img.resize((IMG_SIZE, IMG_
