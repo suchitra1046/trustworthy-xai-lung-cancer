@@ -451,4 +451,124 @@ with left_col:
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
         with st.spinner("Running model and computing Grad-CAM..."):
-            img_pil = input_img.resize((IMG_SIZE, IMG_
+                        img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
+            img_np = np.array(img_pil, dtype=np.float32) / 255.0
+            tensor = preprocess(img_pil).unsqueeze(0).to(device)
+
+            with torch.no_grad():
+                probs = F.softmax(app_model(tensor), dim=1)[0].cpu().numpy()
+                pred_idx = int(np.argmax(probs))
+
+            grayscale_cam = cam_engine(
+                input_tensor=tensor,
+                targets=[ClassifierOutputTarget(pred_idx)],
+            )[0]
+            overlay = show_cam_on_image(img_np, grayscale_cam, use_rgb=True)
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
+        with c2:
+            st.image(overlay, caption="Grad-CAM heatmap (red = highest model weight)", use_container_width=True)
+    else:
+        st.markdown(
+            """
+            <div class="panel" style="margin-top:12px;">
+                <div class="panel-label">Before you upload</div>
+                <p class="body-text">
+                    • This tool expects a <b>single 2D axial lung CT slice</b>, not a chest X-ray or a PDF report.<br>
+                    • Standard hospital CT files are <code>.dcm</code> (DICOM); you will need a PNG or JPG export of one slice to test it here.<br>
+                    • The image is processed in memory to generate the prediction and heatmap.
+                </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+with right_col:
+    if pred_idx is not None and probs is not None:
+        st.markdown(
+            f"""
+            <div class="panel">
+                <div class="panel-label">Model Output (Not a Diagnosis)</div>
+                <div class="result-title">{class_labels[pred_idx]}</div>
+                <p class="body-text">Highest probability: <b>{probs[pred_idx]*100:.1f}%</b> &nbsp;|&nbsp;
+                No Nodule: {probs[0]*100:.1f}% &nbsp;|&nbsp; 1 Nodule: {probs[1]*100:.1f}% &nbsp;|&nbsp; Multiple: {probs[2]*100:.1f}%</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            """
+            <div class="panel">
+                <div class="panel-label">Status</div>
+                <div class="result-title">No scan uploaded</div>
+                <p class="body-text">Upload a 2D CT slice on the left to view the model's prediction, probabilities, and patient/doctor notes.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    tab_patient, tab_doctor = st.tabs(["Patient Guide", "Clinician & Model Audit"])
+
+    with tab_patient:
+        if pred_idx is not None:
+            info = patient_content[pred_idx]
+            st.markdown(
+                f"""
+                <div class="panel" style="margin-top:8px;">
+                    <div class="panel-label">What this means</div>
+                    <p class="body-text"><b>{info['summary']}</b></p>
+                    <p class="body-text">{info['explain']}</p>
+                    <div class="panel-label" style="margin-top:14px;">Good question to ask your doctor</div>
+                    <p class="body-text">“{info['ask']}”</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                """
+                <div class="panel" style="margin-top:8px;">
+                    <div class="panel-label">Understanding lung CT terms</div>
+                    <p class="body-text"><b>What is a nodule?</b> A small, round spot on the lung seen on a CT scan. Most small nodules are benign scars or past infections rather than cancer.</p>
+                    <p class="body-text"><b>What is the colored heatmap?</b> Red and yellow highlight the regions that influenced the AI's guess. In this research model, the highlight does <i>not</i> reliably point to the exact nodule.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    with tab_doctor:
+        if probs is not None:
+            st.markdown('<div class="panel" style="margin-top:8px;"><div class="panel-label">Softmax Probabilities</div>', unsafe_allow_html=True)
+            for i, name in enumerate(class_labels):
+                st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}%")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        st.markdown(
+            """
+            <div class="panel" style="margin-top:8px;">
+                <div class="panel-label">LIDC-IDRI Validation Metrics (Model v2)</div>
+                <div class="metric-row"><span class="m-label">Architecture / Input</span><span class="m-val">ResNet-18 (384×384 RGB)</span></div>
+                <div class="metric-row"><span class="m-label">Test Accuracy (n=204 slices)</span><span class="m-val">49.02%</span></div>
+                <div class="metric-row"><span class="m-label">Faithfulness — Insertion AUC</span><span class="m-val">0.7439</span></div>
+                <div class="metric-row"><span class="m-label">Faithfulness — Deletion AUC</span><span class="m-val">0.4643</span></div>
+                <div class="metric-row"><span class="m-label">Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
+                <div class="metric-row"><span class="m-label">Localization — IoU / Pointing Game</span><span class="m-warn">0.0015 / 0.0000</span></div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown(
+        """
+        <div class="note-box">
+            <b>Limitations:</b> This is a student research prototype, not a clinical device.
+            Accuracy on the 3-class test set is 49.02% and Grad-CAM localization is poor (Pointing Game 0.0).
+            Do not use this output to make medical decisions; always rely on a radiologist reading the full 3D DICOM study.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
