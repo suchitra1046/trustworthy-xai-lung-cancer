@@ -63,7 +63,6 @@ components.html(
         );
         camera.position.set(0, 0.4, 11.5);
 
-        // Medical workspace lighting
         scene.add(new THREE.AmbientLight(0x1e293b, 0.75));
         const keyLight = new THREE.DirectionalLight(0xfff5ea, 1.2);
         keyLight.position.set(-3, 6, 7);
@@ -81,8 +80,6 @@ components.html(
         modelGroup.position.set(2.4, -0.2, -0.5);
         scene.add(modelGroup);
 
-        // Materials
-        // Translucent Deep Blue Body / Torso Shell
         const bodyMat = new THREE.MeshPhysicalMaterial({
           color: 0x1d4ed8,
           emissive: 0x091e42,
@@ -103,7 +100,6 @@ components.html(
           opacity: 0.08
         });
 
-        // Translucent Anatomical Orange Lungs
         const lungMat = new THREE.MeshPhysicalMaterial({
           color: 0xf97316,
           emissive: 0xc2410c,
@@ -123,7 +119,6 @@ components.html(
           opacity: 0.65
         });
 
-        // 1. Torso / Body Silhouette (Chest cavity)
         const torsoGroup = new THREE.Group();
         const torsoGeo = new THREE.CylinderGeometry(1.6, 1.85, 4.8, 36, 18);
         const tPos = torsoGeo.attributes.position;
@@ -131,13 +126,9 @@ components.html(
           let x = tPos.getX(i);
           let y = tPos.getY(i);
           let z = tPos.getZ(i);
-
-          // Flatten front-to-back, widen shoulders/chest
           z *= 0.62;
           const widen = 1.0 + Math.sin((y + 2.4) / 4.8 * Math.PI) * 0.32;
           x *= widen;
-
-          // Neck taper at top
           if (y > 1.6) {
             const nt = (2.4 - y) / 0.8;
             x *= (0.42 + 0.58 * nt);
@@ -146,12 +137,9 @@ components.html(
           tPos.setXYZ(i, x, y, z);
         }
         torsoGeo.computeVertexNormals();
-        const torsoMesh = new THREE.Mesh(torsoGeo, bodyMat);
-        const torsoWire = new THREE.Mesh(torsoGeo, bodyWireMat);
-        torsoGroup.add(torsoMesh, torsoWire);
+        torsoGroup.add(new THREE.Mesh(torsoGeo, bodyMat), new THREE.Mesh(torsoGeo, bodyWireMat));
         modelGroup.add(torsoGroup);
 
-        // 2. Trachea & Airway inside (Orange-tinted light airway)
         const trachea = new THREE.Group();
         const tube = new THREE.Mesh(
           new THREE.CylinderGeometry(0.18, 0.20, 2.0, 18, 1, true),
@@ -172,27 +160,21 @@ components.html(
         }
         modelGroup.add(trachea);
 
-        // 3. Orange Lung Lobes
         function buildOrangeLung(side) {
           const g = new THREE.Group();
           const isLeft = side === -1;
           const geo = new THREE.SphereGeometry(1.35, 36, 36);
           const pos = geo.attributes.position;
-
           for (let i = 0; i < pos.count; i++) {
             let x = pos.getX(i);
             let y = pos.getY(i);
             let z = pos.getZ(i);
-
             y *= 1.45;
             const t = (y + 1.95) / 3.9;
             const taper = 0.52 + (1 - t) * 0.62;
             x *= (isLeft ? 0.78 : 0.86) * taper;
             z *= 0.72 * taper;
-
             if (y < -1.3) y = -1.3 + (y + 1.3) * 0.35;
-
-            // Cardiac notch on left lung
             if (isLeft && x > 0.05 && y < 0.2 && y > -1.5) {
               x -= 0.32 * Math.sin(((y + 1.5) / 1.7) * Math.PI);
             }
@@ -201,7 +183,6 @@ components.html(
           geo.computeVertexNormals();
           g.add(new THREE.Mesh(geo, lungMat));
 
-          // Bronchial branches
           const pts = [
             new THREE.Vector3(-side * 1.05, 0.85, 0),
             new THREE.Vector3(-side * 0.45, 0.45, 0.02),
@@ -212,7 +193,6 @@ components.html(
             new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 20, 0.055, 8, false),
             airwayMat
           ));
-
           g.position.set(side * 1.25, -0.22, 0);
           return g;
         }
@@ -220,13 +200,13 @@ components.html(
         modelGroup.add(buildOrangeLung(-1), buildOrangeLung(1));
 
         window.parent.addEventListener('resize', () => {
-          const w = window.parent.innerWidth, h = window.parent.innerHeight;
+          const w = window.parent.innerWidth;
+          const h = window.parent.innerHeight;
           camera.aspect = w / h;
           camera.updateProjectionMatrix();
           renderer.setSize(w, h);
         });
 
-        // Rotation & rhythmic breathing animation
         const clock = new THREE.Clock();
         function animate() {
           requestAnimationFrame(animate);
@@ -271,38 +251,19 @@ st.markdown(
         margin-bottom: 24px;
         border-bottom: 1px solid #262c36;
     }
-    .brand {
-        font-size: 16px;
-        font-weight: 600;
-        color: #f0f6fc;
-    }
-    .brand span {
-        font-weight: 400;
-        color: #8b949e;
-        margin-left: 10px;
-        font-size: 13px;
-    }
+    .brand { font-size: 16px; font-weight: 600; color: #f0f6fc; }
+    .brand span { font-weight: 400; color: #8b949e; margin-left: 10px; font-size: 13px; }
     .badge {
-        font-size: 11px;
-        color: #8b949e;
-        border: 1px solid #30363d;
-        border-radius: 6px;
-        padding: 3px 8px;
-        background: rgba(22, 27, 34, 0.8);
+        font-size: 11px; color: #8b949e; border: 1px solid #30363d;
+        border-radius: 6px; padding: 3px 8px; background: rgba(22, 27, 34, 0.8);
     }
     .page-title {
-        font-size: 28px;
-        font-weight: 600;
-        color: #f0f6fc;
-        margin: 0 0 6px 0;
-        letter-spacing: -0.02em;
+        font-size: 28px; font-weight: 600; color: #f0f6fc;
+        margin: 0 0 6px 0; letter-spacing: -0.02em;
     }
     .page-sub {
-        font-size: 14px;
-        color: #9ba3b0;
-        line-height: 1.5;
-        margin-bottom: 18px;
-        max-width: 580px;
+        font-size: 14px; color: #9ba3b0; line-height: 1.5;
+        margin-bottom: 18px; max-width: 580px;
     }
     .panel {
         background: rgba(18, 22, 29, 0.88);
@@ -312,32 +273,15 @@ st.markdown(
         margin-bottom: 14px;
     }
     .panel-label {
-        font-size: 11px;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
-        color: #8b949e;
-        margin-bottom: 6px;
+        font-size: 11px; font-weight: 600; text-transform: uppercase;
+        letter-spacing: 0.06em; color: #8b949e; margin-bottom: 6px;
     }
-    .result-title {
-        font-size: 22px;
-        font-weight: 600;
-        color: #f0f6fc;
-        margin: 0 0 6px 0;
-    }
-    .body-text {
-        font-size: 13.5px;
-        color: #c9d1d9;
-        line-height: 1.55;
-        margin: 0 0 10px 0;
-    }
+    .result-title { font-size: 22px; font-weight: 600; color: #f0f6fc; margin: 0 0 6px 0; }
+    .body-text { font-size: 13.5px; color: #c9d1d9; line-height: 1.55; margin: 0 0 10px 0; }
     .body-text:last-child { margin-bottom: 0; }
     .metric-row {
-        display: flex;
-        justify-content: space-between;
-        padding: 8px 0;
-        border-bottom: 1px solid #21262d;
-        font-size: 13px;
+        display: flex; justify-content: space-between;
+        padding: 8px 0; border-bottom: 1px solid #21262d; font-size: 13px;
     }
     .metric-row:last-child { border-bottom: none; padding-bottom: 0; }
     .m-label { color: #9ba3b0; }
@@ -409,6 +353,7 @@ patient_content = {
 IMG_SIZE = 384
 device = torch.device("cpu")
 
+
 @st.cache_resource
 def load_model():
     if not os.path.exists(MODEL_PATH):
@@ -419,6 +364,7 @@ def load_model():
     m.load_state_dict(torch.load(MODEL_PATH, map_location=device))
     m.eval()
     return m.to(device)
+
 
 app_model = load_model()
 cam_engine = GradCAM(model=app_model, target_layers=[app_model.layer4[-1]])
@@ -451,7 +397,7 @@ with left_col:
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
         with st.spinner("Running model and computing Grad-CAM..."):
-                        img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
+            img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
             img_np = np.array(img_pil, dtype=np.float32) / 255.0
             tensor = preprocess(img_pil).unsqueeze(0).to(device)
 
@@ -541,7 +487,10 @@ with right_col:
 
     with tab_doctor:
         if probs is not None:
-            st.markdown('<div class="panel" style="margin-top:8px;"><div class="panel-label">Softmax Probabilities</div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Softmax Probabilities</div>',
+                unsafe_allow_html=True,
+            )
             for i, name in enumerate(class_labels):
                 st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}%")
             st.markdown("</div>", unsafe_allow_html=True)
@@ -571,4 +520,3 @@ with right_col:
         """,
         unsafe_allow_html=True,
     )
-
