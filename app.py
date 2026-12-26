@@ -13,12 +13,12 @@ from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 from pytorch_grad_cam.utils.image import show_cam_on_image
 
 st.set_page_config(
-    page_title="pulmoXAI — Lung Scan Guide",
+    page_title="Lung CT Review Tool",
     page_icon="🫁",
     layout="wide",
 )
 
-# 1. Full-screen 3D Rotating Translucent Lungs (Three.js)
+# 1. Subtle, realistic anatomical 3D lung background (matte CT-volume aesthetic)
 components.html(
     """
     <!DOCTYPE html>
@@ -29,7 +29,6 @@ components.html(
           margin: 0; padding: 0; overflow: hidden;
           background: transparent; width: 100%; height: 100%;
         }
-        canvas { display: block; width: 100%; height: 100%; }
       </style>
     </head>
     <body>
@@ -43,8 +42,7 @@ components.html(
         bgCanvas.style.height = '100vh';
         bgCanvas.style.zIndex = '-1';
         bgCanvas.style.pointerEvents = 'none';
-        bgCanvas.style.background =
-          'radial-gradient(circle at 38% 50%, #17153b 0%, #090a14 55%, #040509 100%)';
+        bgCanvas.style.background = '#0b0e14';
 
         const hostDoc = window.parent ? window.parent.document : document;
         const old = hostDoc.getElementById('lung-3d-bg');
@@ -58,141 +56,153 @@ components.html(
 
         const scene = new THREE.Scene();
         const camera = new THREE.PerspectiveCamera(
-          42,
+          38,
           window.parent.innerWidth / window.parent.innerHeight,
           0.1,
           100
         );
-        camera.position.set(0, 0.3, 9.2);
+        camera.position.set(0, 0.25, 10.5);
 
-        scene.add(new THREE.AmbientLight(0x88bfff, 0.75));
-        const keyLight = new THREE.PointLight(0x6366f1, 2.2, 30);
-        keyLight.position.set(-5, 4, 6);
+        // Soft, realistic CT-scan lighting (neutral clinical tones, no neon)
+        scene.add(new THREE.AmbientLight(0x94a3b8, 0.55));
+        const keyLight = new THREE.DirectionalLight(0xe2e8f0, 0.9);
+        keyLight.position.set(-4, 5, 6);
         scene.add(keyLight);
 
-        const rimLight = new THREE.PointLight(0x38bdf8, 2.0, 30);
-        rimLight.position.set(5, -2, 4);
-        scene.add(rimLight);
+        const fillLight = new THREE.DirectionalLight(0x64748b, 0.6);
+        fillLight.position.set(5, -2, -3);
+        scene.add(fillLight);
 
         const lungGroup = new THREE.Group();
-        lungGroup.position.set(-1.35, -0.15, 0);
+        lungGroup.position.set(2.2, -0.15, -0.5);
         scene.add(lungGroup);
 
-        const lobeGlass = new THREE.MeshPhysicalMaterial({
-          color: 0x7dd3fc, emissive: 0x1e1b4b, emissiveIntensity: 0.45,
-          transparent: true, opacity: 0.16, roughness: 0.25, metalness: 0.1,
-          side: THREE.DoubleSide, depthWrite: false
+        // Matte translucent parenchyma material (looks like a real 3D CT surface rendering)
+        const lobeMat = new THREE.MeshStandardMaterial({
+          color: 0x64748b,
+          roughness: 0.72,
+          metalness: 0.05,
+          transparent: true,
+          opacity: 0.22,
+          side: THREE.DoubleSide,
+          depthWrite: false
         });
-        const lobeWire = new THREE.MeshBasicMaterial({
-          color: 0x38bdf8, wireframe: true, transparent: true, opacity: 0.14
-        });
+
+        // Subtle anatomical contour lines (like CT axial slice planes)
         const tracheaMat = new THREE.MeshStandardMaterial({
-          color: 0xcbd5e1, emissive: 0x334155, emissiveIntensity: 0.4,
-          transparent: true, opacity: 0.65, roughness: 0.4
-        });
-        const noduleMat = new THREE.MeshStandardMaterial({
-          color: 0xfb7185, emissive: 0xe11d48, emissiveIntensity: 1.6, roughness: 0.2
+          color: 0x94a3b8,
+          roughness: 0.6,
+          metalness: 0.05,
+          transparent: true,
+          opacity: 0.42
         });
 
-        const tracheaGroup = new THREE.Group();
-        const tracheaCore = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.24, 0.26, 2.5, 20, 1, true), tracheaMat
+        const airwayMat = new THREE.MeshStandardMaterial({
+          color: 0xcbd5e1,
+          roughness: 0.55,
+          transparent: true,
+          opacity: 0.32
+        });
+
+        // Trachea with realistic cartilage rings
+        const trachea = new THREE.Group();
+        const tube = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.22, 0.25, 2.3, 24, 1, true),
+          tracheaMat
         );
-        tracheaCore.position.y = 2.05;
-        tracheaGroup.add(tracheaCore);
-        for (let i = 0; i < 11; i++) {
-          const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.032, 8, 24), tracheaMat);
-          ring.rotation.x = Math.PI / 2;
-          ring.position.y = 0.95 + i * 0.21;
-          tracheaGroup.add(ring);
-        }
-        lungGroup.add(tracheaGroup);
+        tube.position.y = 2.05;
+        trachea.add(tube);
 
-        function buildLobe(side) {
+        for (let i = 0; i < 14; i++) {
+          const ring = new THREE.Mesh(
+            new THREE.TorusGeometry(0.235, 0.022, 8, 28, Math.PI * 1.65),
+            tracheaMat
+          );
+          ring.rotation.x = Math.PI / 2;
+          ring.rotation.z = -Math.PI * 0.32;
+          ring.position.y = 0.98 + i * 0.16;
+          trachea.add(ring);
+        }
+        lungGroup.add(trachea);
+
+        // Build anatomically asymmetric left and right lungs
+        function buildLung(side) {
           const g = new THREE.Group();
-          const geo = new THREE.SphereGeometry(1.55, 28, 28);
+          const isLeft = side === -1;
+          const geo = new THREE.SphereGeometry(1.5, 40, 40);
           const pos = geo.attributes.position;
+
           for (let i = 0; i < pos.count; i++) {
-            let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-            y *= 1.48;
-            const taper = y > 0 ? Math.max(0.45, 1.0 - y * 0.22) : 1.0 + Math.abs(y) * 0.08;
-            x *= 0.86 * taper; z *= 0.72 * taper;
-            if (y < 0.2 && x * side < 0) x += side * 0.26 * (1 - Math.abs(y) / 2.4);
+            let x = pos.getX(i);
+            let y = pos.getY(i);
+            let z = pos.getZ(i);
+
+            // Elongate vertically
+            y *= 1.52;
+            // Taper apex (top), broaden base (bottom)
+            const t = (y + 2.2) / 4.4;
+            const taper = 0.48 + (1 - t) * 0.65;
+            x *= (isLeft ? 0.78 : 0.88) * taper;
+            z *= 0.68 * taper;
+
+            // Flatten diaphragmatic base slightly
+            if (y < -1.5) y = -1.5 + (y + 1.5) * 0.35;
+
+            // Cardiac notch on left lung
+            if (isLeft && x > 0.1 && y < 0.2 && y > -1.8) {
+              x -= 0.35 * Math.sin(((y + 1.8) / 2.0) * Math.PI);
+            }
             pos.setXYZ(i, x, y, z);
           }
           geo.computeVertexNormals();
-          g.add(new THREE.Mesh(geo, lobeGlass));
-          const wire = new THREE.Mesh(geo, lobeWire);
-          wire.scale.set(1.01, 1.01, 1.01);
-          g.add(wire);
+          g.add(new THREE.Mesh(geo, lobeMat));
 
-          const branchMat = new THREE.MeshBasicMaterial({
-            color: 0xe0f2fe, transparent: true, opacity: 0.42
-          });
-          const curve = new THREE.CatmullRomCurve3([
-            new THREE.Vector3(0, 0.9, 0),
-            new THREE.Vector3(side * 0.85, 0.35, 0.05),
-            new THREE.Vector3(side * 1.45, -0.55, 0.1),
-            new THREE.Vector3(side * 1.85, -1.35, -0.05)
-          ]);
-          g.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 20, 0.065, 8, false), branchMat));
-
-          const subTargets = [
-            [side * 1.9, 0.6, 0.3], [side * 2.1, -0.1, -0.35],
-            [side * 1.35, -1.45, 0.35], [side * 2.25, -1.1, 0.2]
+          // Main bronchus & branching bronchial tree
+          const mainPts = [
+            new THREE.Vector3(-side * 1.25, 0.95, 0),
+            new THREE.Vector3(-side * 0.55, 0.55, 0.02),
+            new THREE.Vector3(0.0, 0.05, 0.05),
+            new THREE.Vector3(side * 0.35, -0.85, -0.05)
           ];
-          subTargets.forEach(t => {
-            const sub = new THREE.CatmullRomCurve3([
-              new THREE.Vector3(side * 1.05, 0.15, 0),
-              new THREE.Vector3(t[0] * 0.72, t[1] * 0.6, t[2] * 0.6),
-              new THREE.Vector3(t[0] * 0.85, t[1], t[2])
-            ]);
-            g.add(new THREE.Mesh(new THREE.TubeGeometry(sub, 12, 0.025, 6, false), branchMat));
+          g.add(new THREE.Mesh(
+            new THREE.TubeGeometry(new THREE.CatmullRomCurve3(mainPts), 24, 0.068, 10, false),
+            airwayMat
+          ));
+
+          const branches = [
+            [[ -side * 0.45, 0.45, 0.02 ], [ side * 0.15, 0.85, 0.25 ], [ side * 0.42, 1.15, 0.18 ]],
+            [[ -side * 0.25, 0.32, 0.02 ], [ side * 0.45, 0.15, -0.25 ], [ side * 0.72, -0.05, -0.35 ]],
+            [[ 0.0, 0.02, 0.04 ], [ side * 0.52, -0.45, 0.28 ], [ side * 0.78, -0.92, 0.22 ]],
+            [[ side * 0.18, -0.45, 0.0 ], [ side * 0.32, -1.1, -0.18 ], [ side * 0.48, -1.45, -0.22 ]],
+            [[ side * 0.15, -0.35, 0.0 ], [ -side * 0.18, -1.05, 0.18 ], [ -side * 0.28, -1.42, 0.25 ]]
+          ];
+          branches.forEach(pts => {
+            const c = new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p)));
+            g.add(new THREE.Mesh(new THREE.TubeGeometry(c, 14, 0.024, 8, false), airwayMat));
           });
-          g.position.set(side * 1.48, -0.35, 0);
+
+          g.position.set(side * 1.46, -0.3, 0);
           return g;
         }
 
-        lungGroup.add(buildLobe(-1), buildLobe(1));
-
-        const nodules = [];
-        [[1.45, 0.55, 0.35, 0.16], [1.95, 0.05, 0.2, 0.12],
-         [1.6, -0.55, 0.42, 0.18], [2.1, -0.95, -0.15, 0.14],
-         [1.35, -1.15, 0.25, 0.11]].forEach(([x, y, z, r]) => {
-          const m = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 16), noduleMat);
-          m.position.set(x, y, z);
-          lungGroup.add(m);
-          nodules.push({ mesh: m });
-        });
-
-        const pGeo = new THREE.BufferGeometry();
-        const pArr = new Float32Array(120 * 3);
-        for (let i = 0; i < pArr.length; i++) pArr[i] = (Math.random() - 0.5) * 18;
-        pGeo.setAttribute('position', new THREE.BufferAttribute(pArr, 3));
-        const particles = new THREE.Points(
-          pGeo,
-          new THREE.PointsMaterial({ color: 0x38bdf8, size: 0.045, transparent: true, opacity: 0.45 })
-        );
-        scene.add(particles);
+        lungGroup.add(buildLung(-1), buildLung(1));
 
         window.parent.addEventListener('resize', () => {
           const w = window.parent.innerWidth, h = window.parent.innerHeight;
-          camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          renderer.setSize(w, h);
         });
 
+        // Slow, steady anatomical rotation
         const clock = new THREE.Clock();
         function animate() {
           requestAnimationFrame(animate);
           const t = clock.getElapsedTime();
-          lungGroup.rotation.y = t * 0.38;
-          lungGroup.rotation.x = Math.sin(t * 0.45) * 0.08;
-          const breath = 1.0 + Math.sin(t * 1.4) * 0.025;
+          lungGroup.rotation.y = t * 0.22;
+          lungGroup.rotation.x = Math.sin(t * 0.3) * 0.04;
+          const breath = 1.0 + Math.sin(t * 1.1) * 0.015;
           lungGroup.scale.set(breath, breath, breath);
-          particles.rotation.y = t * 0.04;
-          nodules.forEach((n, idx) => {
-            const s = 1.0 + Math.sin(t * 3.0 + idx) * 0.22;
-            n.mesh.scale.set(s, s, s);
-          });
           renderer.render(scene, camera);
         }
         animate();
@@ -204,102 +214,129 @@ components.html(
     width=0,
 )
 
-# 2. Frosted-glass Dark Medical UI
+# 2. Clean, restrained clinical UI (flat dark charcoal, zero neon/gloss)
 st.markdown(
     """
     <style>
     .stApp {
         background: transparent !important;
-        color: #f1f5f9;
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+        color: #e6edf3;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     [data-testid="stHeader"] { background: transparent !important; }
     .block-container {
-        padding-top: 1.5rem; padding-bottom: 2rem;
-        max-width: 1380px; position: relative; z-index: 2;
+        padding-top: 1.5rem;
+        padding-bottom: 2.5rem;
+        max-width: 1280px;
+        position: relative;
+        z-index: 2;
     }
     .topbar {
-        display: flex; justify-content: space-between; align-items: center;
-        margin-bottom: 1.4rem; padding-bottom: 0.75rem;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding-bottom: 12px;
+        margin-bottom: 24px;
+        border-bottom: 1px solid #262c36;
     }
-    .brand { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; color: #ffffff; }
+    .brand {
+        font-size: 16px;
+        font-weight: 600;
+        color: #f0f6fc;
+    }
     .brand span {
-        font-weight: 400; color: rgba(226, 232, 240, 0.68); margin-left: 10px;
-        font-size: 14px; border-left: 1px solid rgba(255, 255, 255, 0.2); padding-left: 10px;
+        font-weight: 400;
+        color: #8b949e;
+        margin-left: 10px;
+        font-size: 13px;
     }
-    .pill-date {
-        background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.16);
-        backdrop-filter: blur(12px); border-radius: 999px;
-        padding: 6px 14px; font-size: 12px; color: #e2e8f0;
+    .badge {
+        font-size: 11px;
+        color: #8b949e;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        padding: 3px 8px;
+        background: rgba(22, 27, 34, 0.8);
     }
-    .hero-heading {
-        font-size: 38px; font-weight: 700; line-height: 1.14;
-        letter-spacing: -0.03em; color: #ffffff; margin: 0 0 8px 0;
-        text-shadow: 0 8px 30px rgba(0, 0, 0, 0.7);
+    .page-title {
+        font-size: 28px;
+        font-weight: 600;
+        color: #f0f6fc;
+        margin: 0 0 6px 0;
+        letter-spacing: -0.02em;
     }
-    .hero-sub {
-        font-size: 14.5px; color: rgba(226, 232, 240, 0.82);
-        line-height: 1.5; margin-bottom: 16px; max-width: 560px;
+    .page-sub {
+        font-size: 14px;
+        color: #9ba3b0;
+        line-height: 1.5;
+        margin-bottom: 18px;
+        max-width: 580px;
     }
-    .glass-card {
-        background: rgba(12, 14, 24, 0.58); border: 1px solid rgba(255, 255, 255, 0.12);
-        backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
-        border-radius: 20px; padding: 20px 22px; margin-bottom: 16px;
-        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.42);
+    .panel {
+        background: rgba(18, 22, 29, 0.88);
+        border: 1px solid #262c36;
+        border-radius: 10px;
+        padding: 18px 20px;
+        margin-bottom: 14px;
     }
-    .conclusion-card {
-        background: linear-gradient(135deg, rgba(99, 102, 241, 0.44) 0%, rgba(30, 27, 75, 0.72) 60%, rgba(15, 23, 42, 0.78) 100%);
-        border: 1px solid rgba(165, 180, 252, 0.3);
-        backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
-        border-radius: 20px; padding: 22px; margin-bottom: 16px;
-        box-shadow: 0 20px 50px rgba(67, 56, 202, 0.24);
+    .panel-label {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #8b949e;
+        margin-bottom: 6px;
     }
-    .card-tag {
-        display: inline-block; font-size: 10.5px; font-weight: 700;
-        letter-spacing: 0.08em; text-transform: uppercase;
-        color: #7dd3fc; margin-bottom: 6px;
+    .result-title {
+        font-size: 22px;
+        font-weight: 600;
+        color: #f0f6fc;
+        margin: 0 0 6px 0;
     }
-    .card-title { font-size: 15px; font-weight: 600; color: #ffffff; margin: 0 0 8px 0; }
-    .pred-big { font-size: 26px; font-weight: 800; color: #ffffff; margin: 4px 0 8px 0; }
-    .pred-desc { font-size: 13.5px; color: rgba(226, 232, 240, 0.88); line-height: 1.5; margin-bottom: 12px; }
-    .step-list { font-size: 13px; color: rgba(226, 232, 240, 0.85); line-height: 1.6; padding-left: 18px; margin: 0; }
-    .mini-metrics {
-        display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
-        padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.14);
+    .body-text {
+        font-size: 13.5px;
+        color: #c9d1d9;
+        line-height: 1.55;
+        margin: 0 0 10px 0;
     }
-    .mini-label { font-size: 11px; color: rgba(226, 232, 240, 0.65); }
-    .mini-val { font-size: 15px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
-    .audit-row {
-        display: flex; justify-content: space-between; align-items: center;
-        padding: 9px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 13px;
+    .body-text:last-child { margin-bottom: 0; }
+    .metric-row {
+        display: flex;
+        justify-content: space-between;
+        padding: 8px 0;
+        border-bottom: 1px solid #21262d;
+        font-size: 13px;
     }
-    .audit-row:last-child { border-bottom: none; padding-bottom: 0; }
-    .audit-name { color: rgba(226, 232, 240, 0.82); }
-    .audit-val { font-weight: 700; color: #38bdf8; }
-    .audit-warn { font-weight: 700; color: #fb7185; }
-    .disclaimer {
-        font-size: 12px; color: rgba(253, 230, 138, 0.92);
-        background: rgba(120, 53, 15, 0.34); border: 1px solid rgba(245, 158, 11, 0.32);
-        border-radius: 14px; padding: 12px 16px; margin-top: 12px; backdrop-filter: blur(12px);
-        line-height: 1.45;
+    .metric-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .m-label { color: #9ba3b0; }
+    .m-val { color: #e6edf3; font-weight: 600; }
+    .m-warn { color: #f87171; font-weight: 600; }
+    .note-box {
+        background: rgba(30, 27, 20, 0.88);
+        border: 1px solid #5c4b1e;
+        border-radius: 8px;
+        padding: 12px 14px;
+        font-size: 12.5px;
+        color: #e6cc80;
+        line-height: 1.5;
+        margin-top: 10px;
     }
     div[data-testid="stFileUploader"] {
-        background: rgba(12, 14, 24, 0.58);
-        border: 1px dashed rgba(148, 163, 184, 0.38);
-        border-radius: 16px; padding: 10px; backdrop-filter: blur(14px);
+        background: rgba(18, 22, 29, 0.88);
+        border: 1px dashed #30363d;
+        border-radius: 10px;
+        padding: 8px;
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# Top Bar
 st.markdown(
     """
     <div class="topbar">
-        <div class="brand">pulmoXAI <span>Lung CT Screening Assistant &bull; REVA University</span></div>
-        <div class="pill-date">For Doctors &amp; Patients</div>
+        <div class="brand">Lung CT Review Tool <span>REVA University Final Year Project</span></div>
+        <div class="badge">Research Prototype &bull; 2D Axial CT Slices</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -308,22 +345,32 @@ st.markdown(
 MODEL_PATH = "best_model_v2.pth"
 MODEL_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/best_model_v2.pth"
 
-class_names = ["No Tumor Detected", "Single Nodule Detected", "Multiple Nodules Detected"]
-patient_guides = {
+class_labels = ["No Nodule Detected", "1 Nodule Detected", "Multiple Nodules Detected"]
+patient_content = {
     0: {
-        "headline": "No clear lung nodule spotted in this slice",
-        "meaning": "The AI did not detect any suspicious spot (nodule) in this specific CT image slice. Keep in mind that a full lung scan has many slices—only a radiologist reviewing the entire scan can confirm everything is clear.",
-        "next": "Share your full CT report with your doctor and continue any routine follow-ups they recommend.",
+        "summary": "This single CT slice did not show a clear lung nodule.",
+        "explain": (
+            "A chest CT scan is made up of dozens or hundreds of thin cross-sectional slices. "
+            "Even if this one slice looks clear, a small spot could still appear on a different slice."
+        ),
+        "ask": "Has the radiologist reviewed the complete set of slices, and when should my next routine check be?",
     },
     1: {
-        "headline": "One possible spot (nodule) flagged for review",
-        "meaning": "A lung nodule is a small, round spot on the lung. Most small nodules are actually harmless (such as old scars or past infections), not cancer—but a doctor should always check its exact size and shape.",
-        "next": "Ask your doctor to review the original CT slices and discuss whether a repeat scan or closer look is needed.",
+        "summary": "This slice shows a pattern consistent with a single small spot (nodule).",
+        "explain": (
+            "Finding a lung nodule is common and does not automatically mean cancer. "
+            "Many nodules are harmless scars from past infections, inflammation, or benign tissue. "
+            "Doctors look at size, shape, borders, and change over time to decide what it means."
+        ),
+        "ask": "What size is the spot on the official report, do I have any older scans to compare it with, and do I need a follow-up scan in 3–12 months?",
     },
     2: {
-        "headline": "Multiple possible spots flagged for review",
-        "meaning": "The AI noticed patterns that look like more than one small spot in this CT slice. Multiple spots can have many non-cancerous causes (like inflammation or past infection) as well as conditions that need medical attention.",
-        "next": "Schedule a prompt review with a pulmonologist or radiologist using the complete set of CT scans.",
+        "summary": "This slice shows patterns consistent with more than one spot (nodule).",
+        "explain": (
+            "Multiple small spots on a lung CT often come from prior infections, airway inflammation, "
+            "or other non-cancerous causes, though they always deserve a thorough look by a specialist."
+        ),
+        "ask": "Should I see a pulmonologist for a full review, and what follow-up imaging or tests make sense for me?",
     },
 }
 
@@ -331,9 +378,9 @@ IMG_SIZE = 384
 device = torch.device("cpu")
 
 @st.cache_resource
-def load_v2_model():
+def load_model():
     if not os.path.exists(MODEL_PATH):
-        with st.spinner("Loading AI model (one-time setup)..."):
+        with st.spinner("Downloading model weights (first load only)..."):
             urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
     m = models.resnet18(weights=None)
     m.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m.fc.in_features, 3))
@@ -341,7 +388,7 @@ def load_v2_model():
     m.eval()
     return m.to(device)
 
-app_model = load_v2_model()
+app_model = load_model()
 cam_engine = GradCAM(model=app_model, target_layers=[app_model.layer4[-1]])
 
 preprocess = transforms.Compose([
@@ -350,30 +397,28 @@ preprocess = transforms.Compose([
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
 ])
 
-left_col, right_col = st.columns([1.32, 0.98], gap="large")
+left_col, right_col = st.columns([1.25, 1.0], gap="large")
 pred_idx = None
 probs = None
 
 with left_col:
     st.markdown(
         """
-        <div class="hero-heading">Clearer lung scan<br>insights for everyone</div>
-        <div class="hero-sub">
-            Upload a single 2D lung CT slice to see a <b>plain-language explanation for patients</b>
-            alongside an <b>AI reliability summary for doctors</b>.
+        <div class="page-title">Single-Slice Lung CT Check</div>
+        <div class="page-sub">
+            Upload one 2D axial lung CT image (PNG or JPG). This tool runs a ResNet-18 classifier
+            trained on the LIDC-IDRI dataset and generates a Grad-CAM heatmap showing which pixels
+            influenced the model's output.
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    uploaded = st.file_uploader(
-        "Upload a Lung CT Image (PNG / JPG)",
-        type=["png", "jpg", "jpeg"],
-    )
+    uploaded = st.file_uploader("Upload 2D CT Slice (PNG or JPG)", type=["png", "jpg", "jpeg"])
 
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
-        with st.spinner("Reading CT image & highlighting focus areas..."):
+        with st.spinner("Running model and computing Grad-CAM..."):
             img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
             img_np = np.array(img_pil, dtype=np.float32) / 255.0
             tensor = preprocess(img_pil).unsqueeze(0).to(device)
@@ -388,21 +433,21 @@ with left_col:
             )[0]
             overlay = show_cam_on_image(img_np, grayscale_cam, use_rgb=True)
 
-        img_c1, img_c2 = st.columns(2)
-        with img_c1:
-            st.image(input_img, caption="Original CT Slice", use_container_width=True)
-        with img_c2:
-            st.image(overlay, caption="AI Focus Heatmap (Red = Most Influential)", use_container_width=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
+        with c2:
+            st.image(overlay, caption="Grad-CAM heatmap (red = highest model weight)", use_container_width=True)
     else:
         st.markdown(
             """
-            <div class="glass-card" style="margin-top: 12px;">
-                <div class="card-tag">How to Use</div>
-                <ul class="step-list">
-                    <li><b>Upload</b> a 2D axial lung CT image (PNG or JPG) above.</li>
-                    <li><b>Patients:</b> Read the plain-English summary explaining what the result means and what to ask your doctor.</li>
-                    <li><b>Doctors:</b> Switch to the Clinician tab on the right to inspect probabilities and known AI limitations.</li>
-                </ul>
+            <div class="panel" style="margin-top:12px;">
+                <div class="panel-label">Before you upload</div>
+                <p class="body-text">
+                    • This tool expects a <b>single 2D axial lung CT slice</b>, not a chest X-ray or a PDF report.<br>
+                    • Standard hospital CT files are <code>.dcm</code> (DICOM); you will need a PNG or JPG export of one slice to test it here.<br>
+                    • The image is processed in memory to generate the prediction and heatmap.
+                </p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -410,19 +455,13 @@ with left_col:
 
 with right_col:
     if pred_idx is not None and probs is not None:
-        guide = patient_guides[pred_idx]
-        conf_pct = f"{probs[pred_idx]*100:.1f}%"
         st.markdown(
             f"""
-            <div class="conclusion-card">
-                <div class="card-tag">AI Screening Summary</div>
-                <div class="pred-big">{class_names[pred_idx]}</div>
-                <div class="pred-desc">{guide['headline']} (Model confidence: <b>{conf_pct}</b>)</div>
-                <div class="mini-metrics">
-                    <div><div class="mini-label">No Tumor</div><div class="mini-val">{probs[0]*100:.1f}%</div></div>
-                    <div><div class="mini-label">1 Nodule</div><div class="mini-val">{probs[1]*100:.1f}%</div></div>
-                    <div><div class="mini-label">Multiple</div><div class="mini-val">{probs[2]*100:.1f}%</div></div>
-                </div>
+            <div class="panel">
+                <div class="panel-label">Model Output (Not a Diagnosis)</div>
+                <div class="result-title">{class_labels[pred_idx]}</div>
+                <p class="body-text">Highest probability: <b>{probs[pred_idx]*100:.1f}%</b> &nbsp;|&nbsp;
+                No Nodule: {probs[0]*100:.1f}% &nbsp;|&nbsp; 1 Nodule: {probs[1]*100:.1f}% &nbsp;|&nbsp; Multiple: {probs[2]*100:.1f}%</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -430,35 +469,28 @@ with right_col:
     else:
         st.markdown(
             """
-            <div class="conclusion-card">
-                <div class="card-tag">Waiting for Scan</div>
-                <div class="pred-big">Upload a CT Slice</div>
-                <div class="pred-desc">
-                    Once you upload an image, you will see both a simple explanation for patients
-                    and a detailed reliability breakdown for doctors.
-                </div>
-                <div class="mini-metrics">
-                    <div><div class="mini-label">Scans Studied</div><div class="mini-val">1,018</div></div>
-                    <div><div class="mini-label">Test Accuracy</div><div class="mini-val">49.0%</div></div>
-                    <div><div class="mini-label">AI Heatmaps</div><div class="mini-val">Grad-CAM</div></div>
-                </div>
+            <div class="panel">
+                <div class="panel-label">Status</div>
+                <div class="result-title">No scan uploaded</div>
+                <p class="body-text">Upload a 2D CT slice on the left to view the model's prediction, probabilities, and patient/doctor notes.</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    patient_tab, doctor_tab = st.tabs(["For Patients (Simple Guide)", "For Doctors (Clinical & AI Audit)"])
+    tab_patient, tab_doctor = st.tabs(["Patient Guide", "Clinician & Model Audit"])
 
-    with patient_tab:
+    with tab_patient:
         if pred_idx is not None:
-            g = patient_guides[pred_idx]
+            info = patient_content[pred_idx]
             st.markdown(
                 f"""
-                <div class="glass-card" style="margin-top:8px;">
-                    <div class="card-title">What does this mean?</div>
-                    <div class="pred-desc">{g['meaning']}</div>
-                    <div class="card-title">Recommended Next Step</div>
-                    <div class="pred-desc" style="margin-bottom:0;">{g['next']}</div>
+                <div class="panel" style="margin-top:8px;">
+                    <div class="panel-label">What this means</div>
+                    <p class="body-text"><b>{info['summary']}</b></p>
+                    <p class="body-text">{info['explain']}</p>
+                    <div class="panel-label" style="margin-top:14px;">Good question to ask your doctor</div>
+                    <p class="body-text">“{info['ask']}”</p>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -466,38 +498,32 @@ with right_col:
         else:
             st.markdown(
                 """
-                <div class="glass-card" style="margin-top:8px;">
-                    <div class="card-title">What the colors on the scan mean</div>
-                    <div class="pred-desc">
-                        When a scan is analyzed, <b>warm red/yellow areas</b> show which parts of the image
-                        the AI looked at most closely—not necessarily where cancer is located.
-                    </div>
-                    <div class="card-title">Important to know</div>
-                    <div class="pred-desc" style="margin-bottom:0;">
-                        Most lung spots found on CT scans are harmless. Always discuss your full scan and
-                        symptoms with a qualified doctor.
-                    </div>
+                <div class="panel" style="margin-top:8px;">
+                    <div class="panel-label">Understanding lung CT terms</div>
+                    <p class="body-text"><b>What is a nodule?</b> A small, round spot on the lung seen on a CT scan. Most small nodules are benign scars or past infections rather than cancer.</p>
+                    <p class="body-text"><b>What is the colored heatmap?</b> Red and yellow highlight the regions that influenced the AI's guess. In this research model, the highlight does <i>not</i> reliably point to the exact nodule.</p>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-    with doctor_tab:
+    with tab_doctor:
         if probs is not None:
-            st.markdown('<div class="glass-card" style="margin-top:8px;"><div class="card-title">Class Probability Breakdown</div>', unsafe_allow_html=True)
-            for i, name in enumerate(class_names):
+            st.markdown('<div class="panel" style="margin-top:8px;"><div class="panel-label">Softmax Probabilities</div>', unsafe_allow_html=True)
+            for i, name in enumerate(class_labels):
                 st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}%")
             st.markdown("</div>", unsafe_allow_html=True)
 
         st.markdown(
             """
-            <div class="glass-card" style="margin-top:8px;">
-                <div class="card-title">Model Reliability &amp; XAI Audit (LIDC-IDRI)</div>
-                <div class="audit-row"><span class="audit-name">Architecture / Resolution</span><span class="audit-val">ResNet-18 v2 (384&times;384)</span></div>
-                <div class="audit-row"><span class="audit-name">3-Class Test Accuracy (n=204)</span><span class="audit-val">49.02%</span></div>
-                <div class="audit-row"><span class="audit-name">Faithfulness (Insertion / Deletion AUC)</span><span class="audit-val">0.7439 / 0.4643</span></div>
-                <div class="audit-row"><span class="audit-name">Stability (Noise / +3&deg; Rot SSIM)</span><span class="audit-val">0.6891 / 0.8109</span></div>
-                <div class="audit-row"><span class="audit-name">Localization (IoU / Pointing Game)</span><span class="audit-warn">0.0015 / 0.0000</span></div>
+            <div class="panel" style="margin-top:8px;">
+                <div class="panel-label">LIDC-IDRI Validation Metrics (Model v2)</div>
+                <div class="metric-row"><span class="m-label">Architecture / Input</span><span class="m-val">ResNet-18 (384×384 RGB)</span></div>
+                <div class="metric-row"><span class="m-label">Test Accuracy (n=204 slices)</span><span class="m-val">49.02%</span></div>
+                <div class="metric-row"><span class="m-label">Faithfulness — Insertion AUC</span><span class="m-val">0.7439</span></div>
+                <div class="metric-row"><span class="m-label">Faithfulness — Deletion AUC</span><span class="m-val">0.4643</span></div>
+                <div class="metric-row"><span class="m-label">Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
+                <div class="metric-row"><span class="m-label">Localization — IoU / Pointing Game</span><span class="m-warn">0.0015 / 0.0000</span></div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -505,10 +531,10 @@ with right_col:
 
     st.markdown(
         """
-        <div class="disclaimer">
-            <b>Medical Disclaimer:</b> This is an academic research prototype—<b>not a medical diagnosis</b>.
-            Because the model has moderate accuracy (49.0%) and low nodule localization (Pointing Game = 0.0),
-            every decision must be made by a qualified radiologist or physician reviewing the full 3D CT study.
+        <div class="note-box">
+            <b>Limitations:</b> This is a student research prototype, not a clinical device.
+            Accuracy on the 3-class test set is 49.02% and Grad-CAM localization is poor (Pointing Game 0.0).
+            Do not use this output to make medical decisions; always rely on a radiologist reading the full 3D DICOM study.
         </div>
         """,
         unsafe_allow_html=True,
