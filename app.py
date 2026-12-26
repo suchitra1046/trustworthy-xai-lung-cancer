@@ -622,7 +622,9 @@ with right_col:
             <div class="panel" style="margin-top:8px;">
                 <div class="panel-label">LIDC-IDRI Validation Metrics</div>
                 <div class="metric-row"><span class="m-label">v2 Nodule Count (n=204 test)</span><span class="m-val">49.02% Accuracy</span></div>
-                <div class="metric-row"><span class="m-label">v3 Malignancy (n=196 val/test)</span><span class="m-val">69.90% Best Val Acc (Epoch 3)</span></div>
+                <div class="metric-row"><span class="m-label">v3 Malignancy (n=196 val/test)</span><span class="m-val">69.90% Acc &bull; 0.7737 ROC-AUC</span></div>
+                <div class="metric-row"><span class="m-label">v3 Sensitivity / Specificity</span><span class="m-val">67.86% / 72.62%</span></div>
+                <div class="metric-row"><span class="m-label">v3 Confusion Matrix (TN, FP, FN, TP)</span><span class="m-val">61, 23, 36, 76</span></div>
                 <div class="metric-row"><span class="m-label">v3 Class Balance (Train + Val/Test)</span><span class="m-val">554 Low / 293 High Suspicion</span></div>
                 <div class="metric-row"><span class="m-label">v2 Faithfulness — Insertion / Deletion AUC</span><span class="m-val">0.7439 / 0.4643</span></div>
                 <div class="metric-row"><span class="m-label">v2 Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
@@ -637,9 +639,10 @@ with right_col:
         <div class="note-box">
             <b>Limitations:</b> This is a student research prototype, not a clinical device.
             Grad-CAM localization on v2 is poor (Pointing Game 0.0), and v3 is trained on 847 imbalanced
-            LIDC-IDRI slices (554 low vs. 293 high suspicion). Temperature scaling (T=2.0) is applied
-            only as a heuristic to soften overconfident softmax scores. Do not use this output for
-            medical decisions; always rely on a radiologist reading the full 3D DICOM study.
+            LIDC-IDRI slices (554 low vs. 293 high suspicion) with 36 false negatives on the held-out
+            set. Temperature scaling (T=2.0) is applied only as a heuristic to soften overconfident
+            softmax scores. Do not use this output for medical decisions; always rely on a radiologist
+            reading the full 3D DICOM study.
         </div>
         """,
         unsafe_allow_html=True,
