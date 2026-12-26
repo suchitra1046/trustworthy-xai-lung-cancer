@@ -312,16 +312,21 @@ st.markdown(
     """
     <div class="topbar">
         <div class="brand">Lung CT Review Tool <span>REVA University Final Year Project</span></div>
-        <div class="badge">Research Prototype &bull; 2D Axial CT Slices</div>
+        <div class="badge">Research Prototype &bull; LIDC-IDRI Models v2 &amp; v3</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-MODEL_PATH = "best_model_v2.pth"
-MODEL_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/best_model_v2.pth"
+V2_PATH = "best_model_v2.pth"
+V2_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/best_model_v2.pth"
 
-class_labels = ["No Nodule Detected", "1 Nodule Detected", "Multiple Nodules Detected"]
+V3_PATH = "best_model_v3_malignancy.pth"
+V3_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/best_model_v3_malignancy.pth"
+
+count_labels = ["No Nodule Detected", "1 Nodule Detected", "Multiple Nodules Detected"]
+malig_labels = ["Low Suspicion (Benign)", "High Suspicion (Malignant)"]
+
 patient_content = {
     0: {
         "summary": "This single CT slice did not show a clear lung nodule.",
@@ -355,19 +360,32 @@ device = torch.device("cpu")
 
 
 @st.cache_resource
-def load_model():
-    if not os.path.exists(MODEL_PATH):
-        with st.spinner("Downloading model weights (first load only)..."):
-            urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-    m = models.resnet18(weights=None)
-    m.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m.fc.in_features, 3))
-    m.load_state_dict(torch.load(MODEL_PATH, map_location=device))
-    m.eval()
-    return m.to(device)
+def load_models():
+    if not os.path.exists(V2_PATH):
+        with st.spinner("Downloading nodule-count model (v2)..."):
+            urllib.request.urlretrieve(V2_URL, V2_PATH)
+    m2 = models.resnet18(weights=None)
+    m2.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m2.fc.in_features, 3))
+    m2.load_state_dict(torch.load(V2_PATH, map_location=device))
+    m2.eval()
+
+    m3 = None
+    try:
+        if not os.path.exists(V3_PATH):
+            with st.spinner("Downloading malignancy-suspicion model (v3)..."):
+                urllib.request.urlretrieve(V3_URL, V3_PATH)
+        m3 = models.resnet18(weights=None)
+        m3.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m3.fc.in_features, 2))
+        m3.load_state_dict(torch.load(V3_PATH, map_location=device))
+        m3.eval()
+    except Exception:
+        m3 = None
+
+    return m2.to(device), (m3.to(device) if m3 is not None else None)
 
 
-app_model = load_model()
-cam_engine = GradCAM(model=app_model, target_layers=[app_model.layer4[-1]])
+model_v2, model_v3 = load_models()
+cam_engine = GradCAM(model=model_v2, target_layers=[model_v2.layer4[-1]])
 
 preprocess = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -378,15 +396,17 @@ preprocess = transforms.Compose([
 left_col, right_col = st.columns([1.25, 1.0], gap="large")
 pred_idx = None
 probs = None
+malig_idx = None
+malig_probs = None
 
 with left_col:
     st.markdown(
         """
         <div class="page-title">Single-Slice Lung CT Check</div>
         <div class="page-sub">
-            Upload one 2D axial lung CT image (PNG or JPG). This tool runs a ResNet-18 classifier
-            trained on the LIDC-IDRI dataset and generates a Grad-CAM heatmap showing which pixels
-            influenced the model's output.
+            Upload one 2D axial lung CT image (PNG or JPG). This tool runs two ResNet-18 models trained
+            on LIDC-IDRI: <b>v2</b> estimates nodule count and <b>v3</b> estimates benign vs. malignant
+            suspicion, with a Grad-CAM heatmap.
         </div>
         """,
         unsafe_allow_html=True,
@@ -396,14 +416,18 @@ with left_col:
 
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
-        with st.spinner("Running model and computing Grad-CAM..."):
+        with st.spinner("Running models and computing Grad-CAM..."):
             img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
             img_np = np.array(img_pil, dtype=np.float32) / 255.0
             tensor = preprocess(img_pil).unsqueeze(0).to(device)
 
             with torch.no_grad():
-                probs = F.softmax(app_model(tensor), dim=1)[0].cpu().numpy()
+                probs = F.softmax(model_v2(tensor), dim=1)[0].cpu().numpy()
                 pred_idx = int(np.argmax(probs))
+
+                if model_v3 is not None:
+                    malig_probs = F.softmax(model_v3(tensor), dim=1)[0].cpu().numpy()
+                    malig_idx = int(np.argmax(malig_probs))
 
             grayscale_cam = cam_engine(
                 input_tensor=tensor,
@@ -433,13 +457,23 @@ with left_col:
 
 with right_col:
     if pred_idx is not None and probs is not None:
+        malig_line = ""
+        if pred_idx > 0 and malig_idx is not None and malig_probs is not None:
+            malig_line = (
+                f"<p class='body-text' style='margin-top:8px;'>Malignancy model (v3): "
+                f"<b>{malig_labels[malig_idx]}</b> ({malig_probs[malig_idx]*100:.1f}%)</p>"
+            )
+        elif pred_idx == 0:
+            malig_line = "<p class='body-text' style='margin-top:8px;'>Malignancy model (v3): <b>Not triggered (no nodule detected)</b></p>"
+
         st.markdown(
             f"""
             <div class="panel">
                 <div class="panel-label">Model Output (Not a Diagnosis)</div>
-                <div class="result-title">{class_labels[pred_idx]}</div>
+                <div class="result-title">{count_labels[pred_idx]}</div>
                 <p class="body-text">Highest probability: <b>{probs[pred_idx]*100:.1f}%</b> &nbsp;|&nbsp;
                 No Nodule: {probs[0]*100:.1f}% &nbsp;|&nbsp; 1 Nodule: {probs[1]*100:.1f}% &nbsp;|&nbsp; Multiple: {probs[2]*100:.1f}%</p>
+                {malig_line}
             </div>
             """,
             unsafe_allow_html=True,
@@ -450,7 +484,7 @@ with right_col:
             <div class="panel">
                 <div class="panel-label">Status</div>
                 <div class="result-title">No scan uploaded</div>
-                <p class="body-text">Upload a 2D CT slice on the left to view the model's prediction, probabilities, and patient/doctor notes.</p>
+                <p class="body-text">Upload a 2D CT slice on the left to view the prediction, malignancy estimate, and patient/doctor notes.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -479,7 +513,7 @@ with right_col:
                 <div class="panel" style="margin-top:8px;">
                     <div class="panel-label">Understanding lung CT terms</div>
                     <p class="body-text"><b>What is a nodule?</b> A small, round spot on the lung seen on a CT scan. Most small nodules are benign scars or past infections rather than cancer.</p>
-                    <p class="body-text"><b>What is the colored heatmap?</b> Red and yellow highlight the regions that influenced the AI's guess. In this research model, the highlight does <i>not</i> reliably point to the exact nodule.</p>
+                    <p class="body-text"><b>What does Low vs. High Suspicion mean?</b> It reflects how closely the slice resembles nodules radiologists rated lower (1–2) vs. higher (4–5) for cancer risk in LIDC-IDRI—not a confirmed diagnosis.</p>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -488,23 +522,31 @@ with right_col:
     with tab_doctor:
         if probs is not None:
             st.markdown(
-                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Softmax Probabilities</div>',
+                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Nodule Count Probabilities (v2)</div>',
                 unsafe_allow_html=True,
             )
-            for i, name in enumerate(class_labels):
+            for i, name in enumerate(count_labels):
                 st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}%")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        if malig_probs is not None:
+            st.markdown(
+                '<div class="panel" style="margin-top:8px;"><div class="panel-label">Malignancy Suspicion Probabilities (v3)</div>',
+                unsafe_allow_html=True,
+            )
+            for i, name in enumerate(malig_labels):
+                st.progress(float(malig_probs[i]), text=f"{name}: {malig_probs[i]*100:.1f}%")
             st.markdown("</div>", unsafe_allow_html=True)
 
         st.markdown(
             """
             <div class="panel" style="margin-top:8px;">
-                <div class="panel-label">LIDC-IDRI Validation Metrics (Model v2)</div>
-                <div class="metric-row"><span class="m-label">Architecture / Input</span><span class="m-val">ResNet-18 (384×384 RGB)</span></div>
-                <div class="metric-row"><span class="m-label">Test Accuracy (n=204 slices)</span><span class="m-val">49.02%</span></div>
-                <div class="metric-row"><span class="m-label">Faithfulness — Insertion AUC</span><span class="m-val">0.7439</span></div>
-                <div class="metric-row"><span class="m-label">Faithfulness — Deletion AUC</span><span class="m-val">0.4643</span></div>
-                <div class="metric-row"><span class="m-label">Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
-                <div class="metric-row"><span class="m-label">Localization — IoU / Pointing Game</span><span class="m-warn">0.0015 / 0.0000</span></div>
+                <div class="panel-label">LIDC-IDRI Validation Metrics</div>
+                <div class="metric-row"><span class="m-label">v2 Nodule Count (n=204 test)</span><span class="m-val">49.02% Accuracy</span></div>
+                <div class="metric-row"><span class="m-label">v3 Malignancy (n=196 val/test)</span><span class="m-val">69.90% Best Val Acc (Epoch 3)</span></div>
+                <div class="metric-row"><span class="m-label">v2 Faithfulness — Insertion / Deletion AUC</span><span class="m-val">0.7439 / 0.4643</span></div>
+                <div class="metric-row"><span class="m-label">v2 Stability — Noise / +3° Rot SSIM</span><span class="m-val">0.6891 / 0.8109</span></div>
+                <div class="metric-row"><span class="m-label">v2 Localization — IoU / Pointing Game</span><span class="m-warn">0.0015 / 0.0000</span></div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -514,8 +556,9 @@ with right_col:
         """
         <div class="note-box">
             <b>Limitations:</b> This is a student research prototype, not a clinical device.
-            Accuracy on the 3-class test set is 49.02% and Grad-CAM localization is poor (Pointing Game 0.0).
-            Do not use this output to make medical decisions; always rely on a radiologist reading the full 3D DICOM study.
+            Grad-CAM localization on v2 is poor (Pointing Game 0.0), and v3 is trained on 847 imbalanced
+            LIDC-IDRI slices (554 low vs. 293 high suspicion). Do not use this output to make medical
+            decisions; always rely on a radiologist reading the full 3D DICOM study.
         </div>
         """,
         unsafe_allow_html=True,
