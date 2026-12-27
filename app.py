@@ -1,12 +1,10 @@
 import base64
 import io
 import os
-import re
 import urllib.request
 from datetime import datetime
 
 import numpy as np
-import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 import torch
@@ -44,14 +42,6 @@ DEVICE = torch.device("cpu")
 
 count_labels = ["No Nodule Detected", "1 Nodule Detected", "Multiple Nodules Detected"]
 malig_labels = ["Low Suspicion (Benign-like)", "High Suspicion (Malignant-like)"]
-
-DEFAULT_REF_REMARKS = {
-    "LIDC-IDRI-0001": {"mask_pixels": 454, "malignancy": 5.0, "remark": "High-suspicion nodule (LIDC 5.0, 454 mask px); full 3D review warranted."},
-    "LIDC-IDRI-0005": {"mask_pixels": 63, "malignancy": 3.0, "remark": "Indeterminate/moderate-suspicion nodule (LIDC 3.0, 63 mask px); compare priors."},
-    "LIDC-IDRI-0012": {"mask_pixels": 42, "malignancy": 2.0, "remark": "Low-suspicion small nodule (LIDC 2.0, 42 mask px); often benign/follow-up."},
-    "LIDC-IDRI-0045": {"mask_pixels": 92, "malignancy": 3.0, "remark": "Indeterminate/moderate-suspicion nodule (LIDC 3.0, 92 mask px); verify slices."},
-    "LIDC-IDRI-0049": {"mask_pixels": 60, "malignancy": 2.0, "remark": "Low-suspicion small nodule (LIDC 2.0, 60 mask px); correlate clinically."},
-}
 
 patient_content = {
     0: {
@@ -188,7 +178,13 @@ def _manual_gradcam(model, target_layer, tensor, target_idx):
         cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min())
     else:
         cam_np = np.zeros_like(cam_np)
-    return np.array(Image.fromarray((cam_np * 255).astype(np.uint8)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR), dtype=np.float32) / 255.0
+    return (
+        np.array(
+            Image.fromarray((cam_np * 255).astype(np.uint8)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR),
+            dtype=np.float32,
+        )
+        / 255.0
+    )
 
 
 def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_choice):
@@ -198,7 +194,11 @@ def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_ch
         inp = tensor.detach().clone().requires_grad_(True)
         if HAS_GRADCAM_LIB:
             try:
-                cls = GradCAMPlusPlus if method_name == "Grad-CAM++" else LayerCAM if method_name == "LayerCAM" else GradCAM
+                cls = (
+                    GradCAMPlusPlus
+                    if method_name == "Grad-CAM++"
+                    else LayerCAM if method_name == "LayerCAM" else GradCAM
+                )
                 with cls(model=model, target_layers=[target_layer]) as engine:
                     cam_map = engine(input_tensor=inp, targets=[ClassifierOutputTarget(target_idx)])[0]
             except Exception as exc:
@@ -207,7 +207,15 @@ def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_ch
             cam_map = _manual_gradcam(model, target_layer, inp, target_idx)
     cam_map = np.nan_to_num(cam_map.astype(np.float32), nan=0.0)
     if cam_map.shape != (IMG_SIZE, IMG_SIZE):
-        cam_map = np.array(Image.fromarray((np.clip(cam_map, 0, 1) * 255).astype(np.uint8)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR), dtype=np.float32) / 255.0
+        cam_map = (
+            np.array(
+                Image.fromarray((np.clip(cam_map, 0, 1) * 255).astype(np.uint8)).resize(
+                    (IMG_SIZE, IMG_SIZE), Image.BILINEAR
+                ),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
     if HAS_GRADCAM_LIB:
         try:
             overlay = show_cam_on_image(np.clip(img_np, 0, 1), np.clip(cam_map, 0, 1), use_rgb=True)
@@ -231,8 +239,17 @@ def run_unet_contour(unet_model, img_pil, threshold=0.5):
         t = torch.from_numpy(np.array(img_r.convert("RGB"), dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(DEVICE)
     with torch.no_grad():
         mask_prob = torch.sigmoid(unet_model(t))[0, 0].cpu().numpy()
-    mask_full = np.array(Image.fromarray(((mask_prob >= threshold).astype(np.uint8)) * 255).resize((IMG_SIZE, IMG_SIZE), Image.NEAREST)) > 127
-    eroded = np.array(Image.fromarray(mask_full.astype(np.uint8) * 255).filter(Image.MinFilter(3))) > 127
+    mask_full = (
+        np.array(
+            Image.fromarray(((mask_prob >= threshold).astype(np.uint8)) * 255).resize(
+                (IMG_SIZE, IMG_SIZE), Image.NEAREST
+            )
+        )
+        > 127
+    )
+    eroded = (
+        np.array(Image.fromarray(mask_full.astype(np.uint8) * 255).filter(Image.MinFilter(3))) > 127
+    )
     contour = np.logical_and(mask_full, np.logical_not(eroded))
     overlay = np.array(img_pil.resize((IMG_SIZE, IMG_SIZE)), dtype=np.float32) / 255.0
     if contour.any():
@@ -240,14 +257,72 @@ def run_unet_contour(unet_model, img_pil, threshold=0.5):
     return overlay, mask_full, float(mask_prob.max()), int(mask_full.sum())
 
 
-def compute_overlap_metrics(unet_mask, cam_map, cam_thresh=0.5):
-    if unet_mask is None or not unet_mask.any():
-        return None, None
-    cam_bin = cam_map >= cam_thresh
-    union = np.logical_or(unet_mask, cam_bin).sum()
-    iou = float(np.logical_and(unet_mask, cam_bin).sum()) / float(union) if union > 0 else 0.0
+def analyze_cam_region(cam_map, unet_mask):
     my, mx = np.unravel_index(np.argmax(cam_map), cam_map.shape)
-    return iou, bool(unet_mask[my, mx])
+    ny, nx = my / float(IMG_SIZE), mx / float(IMG_SIZE)
+    if 0.35 <= nx <= 0.65 and 0.35 <= ny <= 0.65:
+        zone = "central mediastinum/hilum"
+    elif nx < 0.25 or nx > 0.75 or ny < 0.22 or ny > 0.82:
+        zone = "peripheral chest wall/rib border"
+    else:
+        zone = "mid-lung parenchyma"
+    in_contour = bool(unet_mask is not None and unet_mask.any() and unet_mask[my, mx])
+    iou = None
+    if unet_mask is not None and unet_mask.any():
+        cam_bin = cam_map >= 0.5
+        union = np.logical_or(unet_mask, cam_bin).sum()
+        iou = float(np.logical_and(unet_mask, cam_bin).sum()) / float(union) if union > 0 else 0.0
+    return {"zone": zone, "in_contour": in_contour, "iou": iou}
+
+
+def build_clinician_reasons(
+    pred_idx, probs, cal_probs, ran_v3, malig_idx, malig_probs, cal_malig_probs,
+    unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method, layer_choice,
+):
+    reasons = []
+    sorted_idx = np.argsort(cal_probs)[::-1]
+    margin_v2 = float((cal_probs[sorted_idx[0]] - cal_probs[sorted_idx[1]]) * 100.0)
+    reasons.append(
+        f"<b>Count reasoning (v2):</b> Chose <i>{count_labels[pred_idx]}</i> with a {margin_v2:.1f} pt "
+        f"margin over <i>{count_labels[sorted_idx[1]]}</i> (softened {cal_probs[pred_idx]*100:.1f}% vs. "
+        f"{cal_probs[sorted_idx[1]]*100:.1f}%). Because v2 is a whole-slice ResNet-18, slice texture and "
+        f"vessel density strongly affect its count."
+    )
+
+    if ran_v3 and malig_idx is not None and cal_malig_probs is not None:
+        gap_v3 = abs(float(cal_malig_probs[1] - cal_malig_probs[0])) * 100.0
+        strength = "clear separation" if gap_v3 >= 25 else "narrow/borderline separation"
+        reasons.append(
+            f"<b>Suspicion reasoning (v3):</b> Scored <i>{malig_labels[malig_idx]}</i> ({strength}, "
+            f"{gap_v3:.1f} pt gap). This reflects LIDC-IDRI rating similarity—not histology—and carries "
+            f"36 validation false negatives (0.7737 ROC-AUC)."
+        )
+    else:
+        reasons.append("<b>Suspicion reasoning (v3):</b> Skipped because 0 nodules were estimated and force-run was off.")
+
+    if unet_px > 0:
+        reasons.append(
+            f"<b>Contour evidence (U-Net):</b> Segmented {unet_px} pixels (peak prob {unet_max_p:.2f}), "
+            f"providing a spatial anchor for the candidate region."
+        )
+    else:
+        reasons.append(
+            f"<b>Contour evidence (U-Net):</b> 0 pixels crossed 0.50 (peak prob {unet_max_p:.2f}). "
+            f"Either no discrete nodule sits on this cut, the lesion is sub-threshold/off-window, or the "
+            f"2D segmentation missed it—forcing escalation."
+        )
+
+    loc_note = (
+        f"{cam_method} on {layer_choice} peaks in <b>{cam_diag_v2['zone']}</b> "
+        f"({'inside U-Net contour' if cam_diag_v2['in_contour'] else 'outside U-Net contour'})."
+    )
+    if cam_diag_v3 is not None:
+        loc_note += (
+            f" v3 context peaks in <b>{cam_diag_v3['zone']}</b> "
+            f"({'inside contour' if cam_diag_v3['in_contour'] else 'outside contour'})."
+        )
+    reasons.append(f"<b>Heatmap attribution check:</b> {loc_note}")
+    return reasons
 
 
 def img_to_b64(img_obj):
@@ -259,13 +334,8 @@ def img_to_b64(img_obj):
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
-def extract_patient_id(filename: str):
-    m = re.search(r"LIDC-IDRI-\d{4}", filename or "")
-    return m.group(0) if m else None
-
-
 def render_holographic_lungs(dimmed: bool):
-    opacity = "0.26" if dimmed else "0.98"
+    opacity = "0.24" if dimmed else "0.98"
     components.html(
         f"""
         <!DOCTYPE html>
@@ -281,81 +351,142 @@ def render_holographic_lungs(dimmed: bool):
               if (!canvas) {{
                 canvas = hostDoc.createElement('canvas');
                 canvas.id = 'lung-holo-bg';
-                canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;background:#05060c;transition:opacity 0.35s ease;';
+                canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;background:#070811;transition:opacity 0.35s ease;';
                 hostDoc.body.prepend(canvas);
               }}
               canvas.style.opacity = '{opacity}';
               if (hostWin.__lungHoloStop) hostWin.__lungHoloStop();
 
               const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true, alpha: true }});
-              renderer.setClearColor(0x05060c, 1);
+              renderer.setClearColor(0x070811, 1);
               renderer.setPixelRatio(Math.min(hostWin.devicePixelRatio || 1, 2));
               renderer.setSize(hostWin.innerWidth, hostWin.innerHeight);
 
               const scene = new THREE.Scene();
-              const camera = new THREE.PerspectiveCamera(36, hostWin.innerWidth / hostWin.innerHeight, 0.1, 100);
-              camera.position.set(0, 0.3, 7.6);
+              const camera = new THREE.PerspectiveCamera(35, hostWin.innerWidth / hostWin.innerHeight, 0.1, 100);
+              camera.position.set(0, 0.25, 7.9);
 
               const root = new THREE.Group();
-              root.position.set(0, -0.35, 0);
+              root.position.set(0, -0.32, 0);
               scene.add(root);
 
-              const wireMat = new THREE.MeshBasicMaterial({{ color: 0x8b5cf6, wireframe: true, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false }});
-              const glowMat = new THREE.MeshBasicMaterial({{ color: 0x5b21b6, transparent: true, opacity: 0.16, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }});
-              const bronchusMat = new THREE.MeshBasicMaterial({{ color: 0xd8b4fe, transparent: true, opacity: 0.92, blending: THREE.AdditiveBlending, depthWrite: false }});
-              const coreMat = new THREE.MeshBasicMaterial({{ color: 0xf5f3ff, transparent: true, opacity: 0.98, blending: THREE.AdditiveBlending, depthWrite: false }});
+              // Translucent holographic shell + subtle wireframe + glowing inner branches
+              const shellMat = new THREE.ShaderMaterial({{
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                side: THREE.DoubleSide,
+                uniforms: {{
+                  uColorCore: {{ value: new THREE.Color(0x6d28d9) }},
+                  uColorRim:  {{ value: new THREE.Color(0xc4b5fd) }},
+                  uOpacity:   {{ value: 0.42 }}
+                }},
+                vertexShader: `
+                  varying vec3 vNormal;
+                  varying vec3 vViewDir;
+                  void main() {{
+                    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+                    vNormal = normalize(normalMatrix * normal);
+                    vViewDir = normalize(-mvPos.xyz);
+                    gl_Position = projectionMatrix * mvPos;
+                  }}
+                `,
+                fragmentShader: `
+                  uniform vec3 uColorCore;
+                  uniform vec3 uColorRim;
+                  uniform float uOpacity;
+                  varying vec3 vNormal;
+                  varying vec3 vViewDir;
+                  void main() {{
+                    float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 2.1);
+                    vec3 col = mix(uColorCore, uColorRim, fresnel);
+                    float alpha = clamp(0.10 + fresnel * 0.68, 0.0, 0.85) * uOpacity;
+                    gl_FragColor = vec4(col, alpha);
+                  }}
+                `
+              }});
 
-              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.3, 24, 14, true), wireMat);
-              trachea.position.y = 1.35;
+              const meshNetMat = new THREE.MeshBasicMaterial({{
+                color: 0xa78bfa,
+                wireframe: true,
+                transparent: true,
+                opacity: 0.16,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              const airwayMat = new THREE.MeshBasicMaterial({{
+                color: 0xe9d5ff,
+                transparent: true,
+                opacity: 0.90,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.25, 24, 16, true), meshNetMat);
+              trachea.position.y = 1.42;
               root.add(trachea);
-              for (let i = 0; i < 13; i++) {{
-                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.018, 6, 24), bronchusMat);
+              for (let i = 0; i < 14; i++) {{
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.017, 6, 24), airwayMat);
                 ring.rotation.x = Math.PI / 2;
-                ring.position.y = 0.32 + i * 0.16;
+                ring.position.y = 0.42 + i * 0.15;
                 root.add(ring);
               }}
 
+              const sparkPositions = [];
               const nodes = [];
               function addBranch(pts, r, hasNode) {{
                 const curve = new THREE.CatmullRomCurve3(pts);
-                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 18, r, 10, false), bronchusMat));
-                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 14, r * 0.45, 8, false), coreMat));
+                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 22, r, 10, false), airwayMat));
+                for (let s = 0.25; s <= 1.0; s += 0.25) {{
+                  const p = curve.getPoint(s);
+                  sparkPositions.push(p.x, p.y, p.z);
+                }}
                 if (hasNode) {{
                   const tip = pts[pts.length - 1];
-                  const node = new THREE.Mesh(new THREE.SphereGeometry(r * 2.4, 10, 10), coreMat.clone());
-                  node.position.copy(tip);
-                  root.add(node);
-                  nodes.push(node);
+                  const dot = new THREE.Mesh(new THREE.SphereGeometry(r * 2.2, 10, 10), airwayMat.clone());
+                  dot.position.copy(tip);
+                  root.add(dot);
+                  nodes.push(dot);
                 }}
               }}
 
               function buildLung(side) {{
                 const isLeft = side === -1;
-                const geo = new THREE.SphereGeometry(1.56, 44, 36);
+                const geo = new THREE.SphereGeometry(1.58, 52, 42);
                 const pos = geo.attributes.position;
                 for (let i = 0; i < pos.count; i++) {{
                   let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-                  y *= 1.56;
-                  const t = (y + 2.4) / 4.8;
-                  const taper = 0.46 + (1 - t) * 0.70;
+                  y *= 1.58;
+                  const t = (y + 2.45) / 4.9;
+                  const taper = 0.46 + (1 - t) * 0.72;
                   x *= (isLeft ? 0.80 : 0.90) * taper;
-                  z *= 0.70 * taper;
-                  if (y < -1.25) y = -1.25 + (y + 1.25) * 0.35;
-                  if (x * side < 0 && y < 0.4 && y > -1.5) x += side * 0.30 * Math.sin(((y + 1.5) / 1.9) * Math.PI);
+                  z *= 0.72 * taper;
+                  if (y < -1.25) y = -1.25 + (y + 1.25) * 0.34;
+                  if (x * side < 0 && y < 0.4 && y > -1.5) x += side * 0.32 * Math.sin(((y + 1.5) / 1.9) * Math.PI);
                   pos.setXYZ(i, x, y, z);
                 }}
                 geo.computeVertexNormals();
                 const lobe = new THREE.Group();
-                lobe.add(new THREE.Mesh(geo, wireMat), new THREE.Mesh(geo, glowMat));
-                lobe.position.set(side * 1.48, -0.42, 0);
+                lobe.add(new THREE.Mesh(geo, shellMat), new THREE.Mesh(geo, meshNetMat));
+                lobe.position.set(side * 1.50, -0.40, 0);
                 root.add(lobe);
 
-                addBranch([new THREE.Vector3(0, 0.22, 0), new THREE.Vector3(side * 0.56, -0.08, 0.02), new THREE.Vector3(side * 1.12, -0.38, 0), new THREE.Vector3(side * 1.48, -0.88, -0.05)], 0.11, false);
-                addBranch([new THREE.Vector3(side * 0.85, -0.22, 0.02), new THREE.Vector3(side * 1.18, 0.32, 0.08), new THREE.Vector3(side * 1.42, 0.78, 0.02)], 0.055, true);
-                addBranch([new THREE.Vector3(side * 1.14, -0.38, 0), new THREE.Vector3(side * 1.82, -0.34, 0.10), new THREE.Vector3(side * 2.25, -0.48, 0.02)], 0.048, true);
-                addBranch([new THREE.Vector3(side * 1.42, -0.82, -0.04), new THREE.Vector3(side * 1.86, -1.32, 0.06), new THREE.Vector3(side * 2.12, -1.78, -0.02)], 0.044, true);
+                addBranch([new THREE.Vector3(0, 0.25, 0), new THREE.Vector3(side * 0.58, -0.06, 0.02), new THREE.Vector3(side * 1.14, -0.36, 0), new THREE.Vector3(side * 1.50, -0.88, -0.05)], 0.11, false);
+                addBranch([new THREE.Vector3(side * 0.86, -0.20, 0.02), new THREE.Vector3(side * 1.20, 0.34, 0.08), new THREE.Vector3(side * 1.45, 0.84, 0.02)], 0.055, true);
+                addBranch([new THREE.Vector3(side * 1.14, -0.36, 0), new THREE.Vector3(side * 1.84, -0.32, 0.10), new THREE.Vector3(side * 2.28, -0.46, 0.02)], 0.048, true);
+                addBranch([new THREE.Vector3(side * 1.46, -0.82, -0.04), new THREE.Vector3(side * 1.90, -1.34, 0.06), new THREE.Vector3(side * 2.16, -1.84, -0.02)], 0.044, true);
+                addBranch([new THREE.Vector3(side * 1.46, -0.82, -0.04), new THREE.Vector3(side * 1.18, -1.52, 0.12), new THREE.Vector3(side * 1.02, -2.02, 0.05)], 0.040, true);
               }}
               buildLung(-1); buildLung(1);
+
+              const sparkGeo = new THREE.BufferGeometry();
+              sparkGeo.setAttribute('position', new THREE.Float32BufferAttribute(sparkPositions, 3));
+              const sparks = new THREE.Points(sparkGeo, new THREE.PointsMaterial({{
+                color: 0xf5f3ff, size: 0.085, transparent: true, opacity: 0.9,
+                blending: THREE.AdditiveBlending, depthWrite: false
+              }}));
+              root.add(sparks);
 
               const onResize = () => {{ camera.aspect = hostWin.innerWidth / hostWin.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(hostWin.innerWidth, hostWin.innerHeight); }};
               hostWin.addEventListener('resize', onResize);
@@ -364,10 +495,10 @@ def render_holographic_lungs(dimmed: bool):
               const animate = () => {{
                 rafId = hostWin.requestAnimationFrame(animate);
                 const t = clock.getElapsedTime();
-                root.rotation.y = t * 0.24;
-                const b = 1.0 + Math.sin(t * 1.25) * 0.02;
+                root.rotation.y = Math.sin(t * 0.35) * 0.55;
+                const b = 1.0 + Math.sin(t * 1.3) * 0.02;
                 root.scale.set(b, b, b);
-                nodes.forEach((n, i) => {{ n.material.opacity = 0.55 + 0.45 * Math.sin(t * 2.4 + i * 1.2); }});
+                nodes.forEach((n, i) => {{ n.material.opacity = 0.55 + 0.45 * Math.sin(t * 2.5 + i * 1.2); }});
                 renderer.render(scene, camera);
               }};
               animate();
@@ -382,7 +513,11 @@ def render_holographic_lungs(dimmed: bool):
     )
 
 
-def build_doctor_report(input_img, unet_overlay, overlay_v2, overlay_v3, count_label, raw_v2, cal_v2, malig_label, raw_v3, cal_v3, cam_method, layer_choice, iou_v2, hit_v2, flags, ref_info):
+def build_doctor_report(
+    input_img, unet_overlay, overlay_v2, overlay_v3,
+    count_label, raw_v2, cal_v2, malig_label, raw_v3, cal_v3,
+    cam_method, layer_choice, cam_diag_v2, reasons, flags,
+):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     cards = [f'<div class="card"><img src="data:image/png;base64,{img_to_b64(input_img)}"><p>Single Axial Slice</p></div>']
     if unet_overlay is not None:
@@ -390,25 +525,22 @@ def build_doctor_report(input_img, unet_overlay, overlay_v2, overlay_v3, count_l
     cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v2)}"><p>{cam_method} (v2)</p></div>')
     if overlay_v3 is not None:
         cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v3)}"><p>{cam_method} (v3)</p></div>')
-    ref_html = (
-        f"<li><b>LIDC-IDRI Reference Remark:</b> {ref_info['remark']} (mask: {ref_info['mask_pixels']} px, malignancy: {ref_info['malignancy']})</li>"
-        if ref_info else "<li><b>LIDC-IDRI Reference Remark:</b> No matching case ID loaded for this slice.</li>"
-    )
+    reasons_li = "".join(f"<li>{r}</li>" for r in reasons)
+    iou_str = f"{cam_diag_v2['iou']*100:.1f}%" if cam_diag_v2["iou"] is not None else "N/A"
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>NodulLens Clinician Note</title>
 <style>body{{font-family:sans-serif;max-width:960px;margin:24px auto;padding:0 20px;color:#111827;}}
 .grid{{display:flex;gap:12px;flex-wrap:wrap;}}.card{{flex:1;min-width:190px;border:1px solid #d1d5db;border-radius:6px;padding:8px;text-align:center;}}
 .card img{{width:100%;border-radius:4px;}}.box{{background:#f9fafb;border:1px solid #d1d5db;border-radius:6px;padding:14px;margin-top:14px;}}
 @media print{{.no-print{{display:none;}}}}</style></head><body>
 <button class="no-print" onclick="window.print()" style="float:right;padding:8px 14px;">Print / Save PDF</button>
-<h2>Clinician Note — {APP_TITLE}</h2><p style="color:#4b5563;font-size:13px;">Generated {ts} &bull; {cam_method} ({layer_choice})</p>
+<h2>Clinician Note — {APP_TITLE}</h2><p style="color:#4b5563;font-size:13px;">Generated {ts} &bull; {cam_method} ({layer_choice}) &bull; IoU: {iou_str}</p>
 <div class="grid">{''.join(cards)}</div>
-<div class="box"><ul>
-<li><b>Nodule count (v2):</b> {count_label} (raw {raw_v2:.1f}%, softened {cal_v2:.1f}%)</li>
-<li><b>Suspicion (v3):</b> {malig_label or 'Not run'} (raw {raw_v3:.1f}%, softened {cal_v3:.1f}%)</li>
-<li><b>Contour overlap:</b> {f'{iou_v2*100:.1f}% (peak hit: {hit_v2})' if iou_v2 is not None else 'N/A (no contour >= 0.5)'}</li>
-{ref_html}
-<li><b>Known limits:</b> v3 validation baseline 0.7737 ROC-AUC, 36 false negatives; heatmaps are context only.</li>
-</ul></div></body></html>"""
+<div class="box">
+  <p><b>Summary:</b> {count_label} (raw {raw_v2:.1f}%, softened {cal_v2:.1f}%) &bull; Suspicion: {malig_label or 'Not run'} (raw {raw_v3:.1f}%, softened {cal_v3:.1f}%)</p>
+  <ul>{reasons_li}</ul>
+  {f"<p><b>Flags:</b> {' '.join(flags)}</p>" if flags else ""}
+  <p><b>Required action:</b> Correlate with full 3D DICOM study, prior scans, and clinical guidelines.</p>
+</div></body></html>"""
 
 
 def build_patient_report(count_idx, malig_label, flags):
@@ -495,7 +627,7 @@ if input_img is None:
             """
             <div class="panel">
                 <div class="label">Clinician Audit &amp; Report (Preview)</div>
-                <div style="font-size:13px;color:#cbd5e1;">Count &amp; suspicion scores, LIDC reference comparison, IoU overlap, and 3D DICOM follow-up.</div>
+                <div style="font-size:13px;color:#cbd5e1;">Model reasoning, contour/heatmap checks, IoU overlap, and 3D DICOM follow-up.</div>
             </div>
             <div class="panel">
                 <div class="label">Patient View &amp; Report (Preview)</div>
@@ -549,7 +681,8 @@ with left:
     if model_unet is not None:
         unet_overlay, unet_mask, unet_max_p, unet_px = run_unet_contour(model_unet, img_pil, threshold=0.5)
 
-    iou_v2, hit_v2 = compute_overlap_metrics(unet_mask, cam_v2, cam_thresh=0.5)
+    cam_diag_v2 = analyze_cam_region(cam_v2, unet_mask)
+    cam_diag_v3 = analyze_cam_region(cam_v3, unet_mask) if cam_v3 is not None else None
 
     panels = [("Uploaded Slice", input_img)]
     if unet_overlay is not None:
@@ -566,7 +699,7 @@ with left:
             <div class="label">Heatmap Color Legend (Context Only)</div>
             <div style="font-size:13px;color:#cbd5e1;">
                 <b>Red/Yellow</b> = strongest positive pull toward the model’s guess &bull; <b>Cyan/Blue</b> = low influence.
-                Primary spatial check: <b>green U-Net contour</b> ({f'IoU {iou_v2*100:.1f}%, hit={hit_v2}' if iou_v2 is not None else 'no contour ≥0.5'}).
+                Primary spatial check: <b>green U-Net contour</b> ({f'IoU {cam_diag_v2["iou"]*100:.1f}%, hit={cam_diag_v2["in_contour"]}' if cam_diag_v2["iou"] is not None else 'no contour ≥0.5'}).
             </div>
         </div>
         """,
@@ -581,6 +714,11 @@ with right:
         flags.append("Low confidence on nodule count.")
     if ran_v3 and cal_malig_probs is not None and cal_malig_probs[malig_idx] < 0.65:
         flags.append("Borderline suspicion score.")
+
+    reasons = build_clinician_reasons(
+        pred_idx, probs, cal_probs, ran_v3, malig_idx, malig_probs, cal_malig_probs,
+        unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method, layer_choice,
+    )
 
     malig_text = (
         f"{malig_labels[malig_idx]} ({malig_probs[malig_idx]*100:.1f}% raw / {cal_malig_probs[malig_idx]*100:.1f}% softened)"
@@ -599,13 +737,14 @@ with right:
     if flags:
         st.markdown(f'<div class="flag"><b>Human Review Required:</b> {" ".join(flags)}</div>', unsafe_allow_html=True)
 
-    matched_id = extract_patient_id(uploaded.name if uploaded else "")
-    ref_info = DEFAULT_REF_REMARKS.get(matched_id)
-
     t_pat, t_doc = st.tabs(["Patient View", "Clinician Audit"])
     with t_pat:
         info = patient_content[pred_idx]
-        st.markdown(f'<div class="panel"><div class="label">Summary</div><b>{info["summary"]}</b><br><br>{info["explain"]}<div class="label" style="margin-top:10px;">Ask Your Doctor</div>“{info["ask"]}”</div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="panel"><div class="label">Summary</div><b>{info["summary"]}</b><br><br>{info["explain"]}'
+            f'<div class="label" style="margin-top:10px;">Ask Your Doctor</div>“{info["ask"]}”</div>',
+            unsafe_allow_html=True,
+        )
         pat_html = build_patient_report(pred_idx, malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None, flags)
         st.download_button("Download Patient Report (HTML/PDF)", pat_html.encode("utf-8"), "nodullens_patient_report.html", "text/html", use_container_width=True)
 
@@ -616,23 +755,12 @@ with right:
             for i, name in enumerate(malig_labels):
                 st.progress(float(malig_probs[i]), text=f"{name}: {malig_probs[i]*100:.1f}% raw | {cal_malig_probs[i]*100:.1f}% softened")
 
-        ref_csv = st.file_uploader("Optional: upload reference_remarks.csv", type=["csv"], key="ref_csv")
-        if ref_csv is not None:
-            rdf = pd.read_csv(ref_csv)
-            hit = rdf[rdf["file"].astype(str) == (uploaded.name if uploaded else "")]
-            if not hit.empty:
-                r0 = hit.iloc[0]
-                ref_info = {"mask_pixels": int(r0.get("mask_pixels", 0)), "malignancy": r0.get("lidc_malignancy", "n/a"), "remark": str(r0.get("reference_remark", ""))}
-
-        if ref_info:
-            ref_mal = float(ref_info["malignancy"])
-            ref_high = ref_mal >= 4.0
-            model_high = bool(ran_v3 and malig_idx == 1)
-            verdict = "Aligned" if ref_high == model_high else "Discrepancy (check model vs. reference)"
-            st.markdown(f'<div class="panel"><div class="label">Reference Comparison ({matched_id})</div>{ref_info["remark"]}<br><b>Check:</b> {verdict} &bull; U-Net vs. ref mask: <b>{"Detected" if unet_px > 0 else "Missed (FN)"}</b></div>', unsafe_allow_html=True)
-        else:
-            st.markdown('<div class="panel"><div class="label">Reference Comparison</div>No LIDC-IDRI case ID matched this filename.</div>', unsafe_allow_html=True)
-
+        st.markdown(
+            '<div class="panel"><div class="label">Why the Model Responded This Way</div><ul style="margin:6px 0 0 18px;font-size:13px;line-height:1.55;">'
+            + "".join(f"<li>{r}</li>" for r in reasons)
+            + "</ul></div>",
+            unsafe_allow_html=True,
+        )
         st.markdown('<div class="warn"><b>Known limits:</b> v3 validation baseline 0.7737 ROC-AUC, 36 false negatives; verify with full 3D DICOM.</div>', unsafe_allow_html=True)
         doc_html = build_doctor_report(
             input_img, unet_overlay, overlay_v2, overlay_v3,
@@ -640,6 +768,6 @@ with right:
             (malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None),
             (float(malig_probs[malig_idx] * 100) if ran_v3 and malig_probs is not None else 0.0),
             (float(cal_malig_probs[malig_idx] * 100) if ran_v3 and cal_malig_probs is not None else 0.0),
-            cam_method, layer_choice, iou_v2, hit_v2, flags, ref_info,
+            cam_method, layer_choice, cam_diag_v2, reasons, flags,
         )
         st.download_button("Download Clinician Report (HTML/PDF)", doc_html.encode("utf-8"), "nodullens_doctor_report.html", "text/html", use_container_width=True)
