@@ -1,4 +1,5 @@
 import base64
+import gc
 import io
 import os
 import urllib.request
@@ -36,7 +37,7 @@ V3_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/d
 UNET_PATH = "unet_best.pth"
 UNET_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/unet_best.pth"
 
-IMG_SIZE = 384
+IMG_SIZE = 256
 TEMPERATURE = 2.0
 DEVICE = torch.device("cpu")
 
@@ -110,6 +111,18 @@ class UNet(nn.Module):
         return self.output(d1)
 
 
+def _safe_load_state_dict(path):
+    try:
+        sd = torch.load(path, map_location=DEVICE, weights_only=True)
+    except Exception:
+        sd = torch.load(path, map_location=DEVICE, weights_only=False)
+    if isinstance(sd, dict) and "state_dict" in sd:
+        sd = sd["state_dict"]
+    elif isinstance(sd, dict) and "model_state_dict" in sd:
+        sd = sd["model_state_dict"]
+    return sd
+
+
 @st.cache_resource
 def load_models():
     if not os.path.exists(V2_PATH):
@@ -117,7 +130,7 @@ def load_models():
             urllib.request.urlretrieve(V2_URL, V2_PATH)
     m2 = models.resnet18(weights=None)
     m2.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m2.fc.in_features, 3))
-    m2.load_state_dict(torch.load(V2_PATH, map_location=DEVICE))
+    m2.load_state_dict(_safe_load_state_dict(V2_PATH))
     m2.eval()
 
     m3 = None
@@ -126,7 +139,7 @@ def load_models():
             urllib.request.urlretrieve(V3_URL, V3_PATH)
         m3 = models.resnet18(weights=None)
         m3.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m3.fc.in_features, 2))
-        m3.load_state_dict(torch.load(V3_PATH, map_location=DEVICE))
+        m3.load_state_dict(_safe_load_state_dict(V3_PATH))
         m3.eval()
     except Exception:
         m3 = None
@@ -135,19 +148,17 @@ def load_models():
     try:
         if not os.path.exists(UNET_PATH):
             urllib.request.urlretrieve(UNET_URL, UNET_PATH)
-        sd = torch.load(UNET_PATH, map_location=DEVICE, weights_only=False)
-        if isinstance(sd, dict) and "state_dict" in sd:
-            sd = sd["state_dict"]
-        elif isinstance(sd, dict) and "model_state_dict" in sd:
-            sd = sd["model_state_dict"]
+        sd = _safe_load_state_dict(UNET_PATH)
         in_ch = int(sd["enc1.block.0.weight"].shape[1])
         base = int(sd["enc1.block.0.weight"].shape[0])
         unet = UNet(in_ch=in_ch, out_ch=1, base=base)
         unet.load_state_dict(sd)
         unet.eval()
+        del sd
     except Exception:
         unet = None
 
+    gc.collect()
     return m2.to(DEVICE), (m3.to(DEVICE) if m3 else None), (unet.to(DEVICE) if unet else None)
 
 
@@ -174,6 +185,8 @@ def _manual_gradcam(model, target_layer, tensor, target_idx):
         h1.remove()
         h2.remove()
         model.zero_grad(set_to_none=True)
+        activations.clear()
+        gradients.clear()
     if cam_np.max() > cam_np.min():
         cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min())
     else:
@@ -188,7 +201,7 @@ def _manual_gradcam(model, target_layer, tensor, target_idx):
 
 
 def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_choice):
-    target_layer = model.layer3[-1] if layer_choice == "layer3 (24x24)" else model.layer4[-1]
+    target_layer = model.layer3[-1] if layer_choice.startswith("layer3") else model.layer4[-1]
     cam_map, err = None, None
     with torch.enable_grad():
         inp = tensor.detach().clone().requires_grad_(True)
@@ -205,6 +218,7 @@ def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_ch
                 err = str(exc)
         if cam_map is None or not np.isfinite(cam_map).any() or float(np.max(cam_map)) == 0.0:
             cam_map = _manual_gradcam(model, target_layer, inp, target_idx)
+        del inp
     cam_map = np.nan_to_num(cam_map.astype(np.float32), nan=0.0)
     if cam_map.shape != (IMG_SIZE, IMG_SIZE):
         cam_map = (
@@ -239,6 +253,7 @@ def run_unet_contour(unet_model, img_pil, threshold=0.5):
         t = torch.from_numpy(np.array(img_r.convert("RGB"), dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(DEVICE)
     with torch.no_grad():
         mask_prob = torch.sigmoid(unet_model(t))[0, 0].cpu().numpy()
+    del t
     mask_full = (
         np.array(
             Image.fromarray(((mask_prob >= threshold).astype(np.uint8)) * 255).resize(
@@ -380,7 +395,7 @@ def render_holographic_lungs(dimmed: bool):
                 ? [hostWin.innerWidth || window.innerWidth, hostWin.innerHeight || window.innerHeight]
                 : [window.innerWidth || 900, window.innerHeight || 480];
               const [w0, h0] = getSize();
-              renderer.setPixelRatio(Math.min(hostWin.devicePixelRatio || 1, 2));
+              renderer.setPixelRatio(Math.min(hostWin.devicePixelRatio || 1, 1.5));
               renderer.setSize(w0, h0);
 
               const scene = new THREE.Scene();
@@ -408,12 +423,11 @@ def render_holographic_lungs(dimmed: bool):
                 blending: THREE.AdditiveBlending, depthWrite: false
               }});
 
-              // Ribbed trachea
-              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.1, 20, 12, true), rimWireMat);
+              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.1, 18, 10, true), rimWireMat);
               trachea.position.y = 1.48;
               root.add(trachea);
               for (let i = 0; i < 14; i++) {{
-                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.018, 6, 22), tracheaMat);
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.018, 6, 18), tracheaMat);
                 ring.rotation.x = Math.PI / 2;
                 ring.position.y = 0.50 + i * 0.145;
                 root.add(ring);
@@ -423,14 +437,14 @@ def render_holographic_lungs(dimmed: bool):
               const nodes = [];
               function addBranch(pts, r, hasTip) {{
                 const curve = new THREE.CatmullRomCurve3(pts);
-                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 22, r, 10, false), airwayMat));
-                for (let k = 0.2; k <= 1.0; k += 0.16) {{
+                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 18, r, 8, false), airwayMat));
+                for (let k = 0.2; k <= 1.0; k += 0.2) {{
                   const p = curve.getPoint(k);
                   sparkPts.push(p.x, p.y, p.z);
                 }}
                 if (hasTip) {{
                   const tip = pts[pts.length - 1];
-                  const dot = new THREE.Mesh(new THREE.SphereGeometry(r * 2.1, 10, 10), airwayMat.clone());
+                  const dot = new THREE.Mesh(new THREE.SphereGeometry(r * 2.1, 8, 8), airwayMat.clone());
                   dot.position.copy(tip);
                   root.add(dot);
                   nodes.push(dot);
@@ -439,7 +453,7 @@ def render_holographic_lungs(dimmed: bool):
 
               function buildLobe(side) {{
                 const isLeft = side === -1;
-                const geo = new THREE.SphereGeometry(1.56, 48, 40);
+                const geo = new THREE.SphereGeometry(1.56, 36, 30);
                 const pos = geo.attributes.position;
                 for (let i = 0; i < pos.count; i++) {{
                   let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
@@ -461,7 +475,6 @@ def render_holographic_lungs(dimmed: bool):
                 lobe.position.set(side * 1.48, -0.40, 0);
                 root.add(lobe);
 
-                // Primary + secondary + peripheral bronchial tree
                 addBranch([new THREE.Vector3(0, 0.32, 0), new THREE.Vector3(side * 0.56, 0.0, 0.02), new THREE.Vector3(side * 1.12, -0.34, 0.0), new THREE.Vector3(side * 1.48, -0.88, -0.05)], 0.115, false);
                 addBranch([new THREE.Vector3(side * 0.82, -0.18, 0.02), new THREE.Vector3(side * 1.18, 0.36, 0.10), new THREE.Vector3(side * 1.44, 0.96, 0.04)], 0.058, true);
                 addBranch([new THREE.Vector3(side * 1.18, 0.36, 0.10), new THREE.Vector3(side * 1.68, 0.52, -0.08), new THREE.Vector3(side * 2.02, 0.25, 0.04)], 0.032, true);
@@ -472,14 +485,13 @@ def render_holographic_lungs(dimmed: bool):
               }}
               buildLobe(-1); buildLobe(1);
 
-              // Scatter glowing alveolar specks inside both lobes
               for (let l = 0; l < 2; l++) {{
                 const side = l === 0 ? -1 : 1;
-                for (let i = 0; i < 95; i++) {{
+                for (let i = 0; i < 75; i++) {{
                   const ang = i * 2.39996;
-                  const rad = 0.25 + (i / 95) * 1.15;
+                  const rad = 0.25 + (i / 75) * 1.15;
                   const px = side * 1.48 + Math.cos(ang) * rad * 0.72;
-                  const py = -0.40 + (((i % 19) / 18) - 0.5) * 3.1;
+                  const py = -0.40 + (((i % 15) / 14) - 0.5) * 3.1;
                   const pz = Math.sin(ang) * rad * 0.55;
                   sparkPts.push(px, py, pz);
                 }}
@@ -505,7 +517,6 @@ def render_holographic_lungs(dimmed: bool):
               const animate = () => {{
                 rafId = hostWin.requestAnimationFrame(animate);
                 const t = clock.getElapsedTime();
-                // Full continuous rotation around vertical axis
                 root.rotation.y = t * 0.28;
                 const breath = 1.0 + Math.sin(t * 1.25) * 0.02;
                 root.scale.set(breath, breath, breath);
@@ -621,7 +632,7 @@ if input_img is None:
                 <div class="label">Known Guardrails</div>
                 <div style="font-size:13px;color:#cbd5e1;line-height:1.55;">
                     Missed cancers remain possible on validation (36 misses).<br>
-                    Slice size: <b>384×384</b> &bull; Detail pass: <b>mid-level</b><br>
+                    Slice size: <b>256×256</b> &bull; Detail pass: <b>outer/mid</b><br>
                     Color shading is context, not a tumor border.
                 </div>
             </div>
@@ -669,7 +680,7 @@ left, right = st.columns([1.3, 1.0], gap="large")
 with left:
     c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
     cam_method = c1.selectbox("Shading map", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
-    layer_choice = c2.selectbox("Detail level", ["layer3 (24x24)", "layer4 (12x12)"], index=0)
+    layer_choice = c2.selectbox("Detail level", ["layer4 (12x12)", "layer3 (24x24)"], index=0)
     force_v3 = c3.checkbox("Check suspicion even if 0", value=False)
 
     img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
@@ -694,6 +705,9 @@ with left:
     cam_v3 = overlay_v3 = None
     if ran_v3 and malig_idx is not None:
         cam_v3, overlay_v3, _ = compute_cam_overlay(model_v3, img_np, tensor, malig_idx, cam_method, layer_choice)
+
+    del tensor
+    gc.collect()
 
     unet_overlay = unet_mask = None
     unet_max_p = 0.0
