@@ -239,7 +239,7 @@ st.markdown(
     .block-container {
         padding-top: 1.5rem;
         padding-bottom: 2.5rem;
-        max-width: 1280px;
+        max-width: 1320px;
         position: relative;
         z-index: 2;
     }
@@ -263,7 +263,7 @@ st.markdown(
     }
     .page-sub {
         font-size: 14px; color: #9ba3b0; line-height: 1.5;
-        margin-bottom: 18px; max-width: 580px;
+        margin-bottom: 18px; max-width: 620px;
     }
     .panel {
         background: rgba(13, 17, 23, 0.92);
@@ -297,6 +297,16 @@ st.markdown(
         line-height: 1.5;
         margin-top: 10px;
     }
+    .xai-box {
+        background: rgba(15, 23, 36, 0.92);
+        border: 1px solid #2b4363;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-top: 12px;
+        font-size: 13px;
+        color: #d6e4f0;
+        line-height: 1.55;
+    }
     .flag-box {
         background: rgba(45, 22, 24, 0.92);
         border: 1px solid #8a3038;
@@ -322,7 +332,7 @@ st.markdown(
     """
     <div class="topbar">
         <div class="brand">Lung CT Review Tool <span>REVA University Final Year Project</span></div>
-        <div class="badge">Research Prototype &bull; Dual XAI (v2 + v3)</div>
+        <div class="badge">Research Prototype &bull; U-Net + Dual XAI (v2 + v3)</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -333,6 +343,9 @@ V2_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/d
 
 V3_PATH = "best_model_v3_malignancy.pth"
 V3_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/best_model_v3_malignancy.pth"
+
+UNET_PATH = "unet_best.pth"
+UNET_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/unet_best.pth"
 
 count_labels = ["No Nodule Detected", "1 Nodule Detected", "Multiple Nodules Detected"]
 malig_labels = ["Low Suspicion (Benign)", "High Suspicion (Malignant)"]
@@ -369,6 +382,57 @@ IMG_SIZE = 384
 device = torch.device("cpu")
 
 
+# Exact U-Net matching your unet_best.pth (106 tensors: enc1..4, bottleneck, up4..1, dec4..1, output)
+class ConvBlock(nn.Module):
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class UNet(nn.Module):
+    def __init__(self, in_ch=1, out_ch=1, base=32):
+        super().__init__()
+        self.enc1 = ConvBlock(in_ch, base)
+        self.enc2 = ConvBlock(base, base * 2)
+        self.enc3 = ConvBlock(base * 2, base * 4)
+        self.enc4 = ConvBlock(base * 4, base * 8)
+        self.pool = nn.MaxPool2d(2)
+        self.bottleneck = ConvBlock(base * 8, base * 16)
+
+        self.up4 = nn.ConvTranspose2d(base * 16, base * 8, kernel_size=2, stride=2)
+        self.dec4 = ConvBlock(base * 16, base * 8)
+        self.up3 = nn.ConvTranspose2d(base * 8, base * 4, kernel_size=2, stride=2)
+        self.dec3 = ConvBlock(base * 8, base * 4)
+        self.up2 = nn.ConvTranspose2d(base * 4, base * 2, kernel_size=2, stride=2)
+        self.dec2 = ConvBlock(base * 4, base * 2)
+        self.up1 = nn.ConvTranspose2d(base * 2, base, kernel_size=2, stride=2)
+        self.dec1 = ConvBlock(base * 2, base)
+        self.output = nn.Conv2d(base, out_ch, kernel_size=1)
+
+    def forward(self, x):
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool(e1))
+        e3 = self.enc3(self.pool(e2))
+        e4 = self.enc4(self.pool(e3))
+        b = self.bottleneck(self.pool(e4))
+
+        d4 = self.dec4(torch.cat([self.up4(b), e4], dim=1))
+        d3 = self.dec3(torch.cat([self.up3(d4), e3], dim=1))
+        d2 = self.dec2(torch.cat([self.up2(d3), e2], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
+        return self.output(d1)
+
+
 @st.cache_resource
 def load_models():
     if not os.path.exists(V2_PATH):
@@ -391,7 +455,25 @@ def load_models():
     except Exception:
         m3 = None
 
-    return m2.to(device), (m3.to(device) if m3 is not None else None)
+    unet = None
+    try:
+        if not os.path.exists(UNET_PATH):
+            with st.spinner("Downloading U-Net segmentation model..."):
+                urllib.request.urlretrieve(UNET_URL, UNET_PATH)
+        sd = torch.load(UNET_PATH, map_location=device, weights_only=False)
+        if isinstance(sd, dict) and "state_dict" in sd:
+            sd = sd["state_dict"]
+        elif isinstance(sd, dict) and "model_state_dict" in sd:
+            sd = sd["model_state_dict"]
+        in_ch = int(sd["enc1.block.0.weight"].shape[1])
+        base = int(sd["enc1.block.0.weight"].shape[0])
+        unet = UNet(in_ch=in_ch, out_ch=1, base=base)
+        unet.load_state_dict(sd)
+        unet.eval()
+    except Exception:
+        unet = None
+
+    return m2.to(device), (m3.to(device) if m3 is not None else None), (unet.to(device) if unet is not None else None)
 
 
 def build_cam(model, method_name):
@@ -407,7 +489,34 @@ def temp_scaled_probs(logits, temperature=2.0):
     return F.softmax(logits / temperature, dim=0).cpu().numpy()
 
 
-model_v2, model_v3 = load_models()
+def run_unet_overlay(unet_model, img_pil, threshold=0.5):
+    in_ch = unet_model.enc1.block[0].in_channels
+    img_resized = img_pil.resize((256, 256))
+    if in_ch == 1:
+        arr = np.array(img_resized.convert("L"), dtype=np.float32) / 255.0
+        t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0).to(device)
+    else:
+        arr = np.array(img_resized.convert("RGB"), dtype=np.float32) / 255.0
+        t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
+
+    with torch.no_grad():
+        mask_prob = torch.sigmoid(unet_model(t))[0, 0].cpu().numpy()
+
+    mask_bin = (mask_prob >= threshold).astype(np.uint8)
+    mask_full = np.array(
+        Image.fromarray(mask_bin * 255).resize((IMG_SIZE, IMG_SIZE), Image.NEAREST)
+    ) > 127
+
+    base_rgb = np.array(img_pil.resize((IMG_SIZE, IMG_SIZE)), dtype=np.float32) / 255.0
+    overlay = base_rgb.copy()
+    if mask_full.any():
+        overlay[mask_full, 0] = overlay[mask_full, 0] * 0.45
+        overlay[mask_full, 1] = np.clip(overlay[mask_full, 1] * 0.45 + 0.55, 0, 1)
+        overlay[mask_full, 2] = overlay[mask_full, 2] * 0.45
+    return overlay, float(mask_prob.max()), int(mask_full.sum())
+
+
+model_v2, model_v3, model_unet = load_models()
 
 preprocess = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -415,7 +524,7 @@ preprocess = transforms.Compose([
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
 ])
 
-left_col, right_col = st.columns([1.25, 1.0], gap="large")
+left_col, right_col = st.columns([1.3, 1.0], gap="large")
 pred_idx = None
 probs = None
 cal_probs = None
@@ -429,9 +538,9 @@ with left_col:
         """
         <div class="page-title">Single-Slice Lung CT Check</div>
         <div class="page-sub">
-            Upload one 2D axial lung CT image (PNG or JPG). Runs both ResNet-18 models trained
-            on LIDC-IDRI: <b>v2</b> (nodule count) and <b>v3</b> (benign vs. malignant suspicion),
-            with side-by-side explainability heatmaps.
+            Upload one 2D axial lung CT image (PNG or JPG). Compares <b>U-Net nodule localization</b>
+            (green mask) directly against <b>ResNet-18 heatmaps</b> for <b>v2</b> (nodule count)
+            and <b>v3</b> (benign vs. malignant suspicion).
         </div>
         """,
         unsafe_allow_html=True,
@@ -455,7 +564,7 @@ with left_col:
 
     if uploaded is not None:
         input_img = Image.open(uploaded).convert("RGB")
-        with st.spinner(f"Running v2, v3, and {cam_method}..."):
+        with st.spinner(f"Running U-Net, v2, v3, and {cam_method}..."):
             img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
             img_np = np.array(img_pil, dtype=np.float32) / 255.0
             tensor = preprocess(img_pil).unsqueeze(0).to(device)
@@ -487,20 +596,41 @@ with left_col:
                 )[0]
                 overlay_v3 = show_cam_on_image(img_np, cam_v3, use_rgb=True)
 
+            unet_overlay, unet_max_p, unet_px = (None, 0.0, 0)
+            if model_unet is not None:
+                try:
+                    unet_overlay, unet_max_p, unet_px = run_unet_overlay(model_unet, img_pil, threshold=0.5)
+                except Exception:
+                    unet_overlay = None
+
+        panels = [("Uploaded CT slice", input_img)]
+        if unet_overlay is not None:
+            cap = (
+                f"U-Net mask ({unet_px} px)"
+                if unet_px > 0
+                else f"U-Net mask (no spot ≥0.5, max {unet_max_p:.2f})"
+            )
+            panels.append((cap, unet_overlay))
+        panels.append((f"v2 Nodule Count ({cam_method})", overlay_v2))
         if overlay_v3 is not None:
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
-            with c2:
-                st.image(overlay_v2, caption=f"v2 Nodule Count ({cam_method})", use_container_width=True)
-            with c3:
-                st.image(overlay_v3, caption=f"v3 Malignancy ({cam_method})", use_container_width=True)
-        else:
-            c1, c2 = st.columns(2)
-            with c1:
-                st.image(input_img, caption="Uploaded CT slice", use_container_width=True)
-            with c2:
-                st.image(overlay_v2, caption=f"v2 Nodule Count ({cam_method})", use_container_width=True)
+            panels.append((f"v3 Malignancy ({cam_method})", overlay_v3))
+
+        cols = st.columns(len(panels))
+        for col, (caption, img_obj) in zip(cols, panels):
+            with col:
+                st.image(img_obj, caption=caption, use_container_width=True)
+
+        st.markdown(
+            f"""
+            <div class="xai-box">
+                <b>How to read these visuals (and why heatmaps can look blurry):</b><br>
+                • <b style="color:#4ade80;">Green mask (U-Net):</b> Trained pixel-by-pixel to highlight where a nodule physically sits on the slice.<br>
+                • <b style="color:#f87171;">Red / yellow areas ({cam_method}):</b> Show which broad regions of the image pushed the classifier's score up—<b>not</b> an exact tumor outline. Because ResNet-18's final layer shrinks a 384×384 slice down to 12×12, stretching it back up turns small clues into wide blobs.<br>
+                • <b>Why they may not overlap:</b> In our LIDC-IDRI audit on <b>v2</b>, Grad-CAM localization was very low (IoU <code>0.0015</code>, Pointing Game <code>0.0000</code>). Comparing the green U-Net mask against the red heatmap helps you see whether the classifier is actually looking at the nodule or using surrounding lung context.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
     else:
         st.markdown(
             """
@@ -508,8 +638,8 @@ with left_col:
                 <div class="panel-label">Before you upload</div>
                 <p class="body-text">
                     • This tool expects a <b>single 2D axial lung CT slice</b>, not a chest X-ray or a PDF report.<br>
-                    • Standard hospital CT files are <code>.dcm</code> (DICOM); you will need a PNG or JPG export of one slice to test it here.<br>
-                    • Switch between <b>Grad-CAM++</b>, <b>LayerCAM</b>, and <b>Grad-CAM</b> above to compare how focused the heatmaps are.
+                    • Standard hospital CT files are <code>.dcm</code> (DICOM); export one slice as PNG or JPG to test it here.<br>
+                    • Once uploaded, compare the <b>green U-Net outline</b> against the <b>red/yellow heatmaps</b> to see where each model is actually looking.
                 </p>
             </div>
             """,
@@ -544,7 +674,6 @@ with right_col:
             unsafe_allow_html=True,
         )
 
-        # Reliability / Disagreement Flag
         flags = []
         if cal_probs[pred_idx] < 0.60:
             flags.append("Low calibrated confidence on nodule counting (v2).")
@@ -563,7 +692,7 @@ with right_col:
             <div class="panel">
                 <div class="panel-label">Status</div>
                 <div class="result-title">No scan uploaded</div>
-                <p class="body-text">Upload a 2D CT slice on the left to view dual-model predictions, side-by-side heatmaps, and reliability checks.</p>
+                <p class="body-text">Upload a 2D CT slice on the left to view the U-Net nodule mask, dual-model predictions, side-by-side heatmaps, and reliability checks.</p>
             </div>
             """,
             unsafe_allow_html=True,
