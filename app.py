@@ -168,17 +168,16 @@ def load_models():
     return m2.to(DEVICE), (m3.to(DEVICE) if m3 else None), (unet.to(DEVICE) if unet else None)
 
 
-def _fallback_overlay(img_np, cam_map):
-    cmap = plt_jet_like(cam_map)
-    return np.clip(0.58 * img_np + 0.42 * cmap, 0.0, 1.0)
-
-
 def plt_jet_like(cam_map):
     x = np.clip(cam_map, 0.0, 1.0)
     r = np.clip(1.5 - np.abs(4.0 * x - 3.0), 0.0, 1.0)
     g = np.clip(1.5 - np.abs(4.0 * x - 2.0), 0.0, 1.0)
     b = np.clip(1.5 - np.abs(4.0 * x - 1.0), 0.0, 1.0)
     return np.stack([r, g, b], axis=-1)
+
+
+def _fallback_overlay(img_np, cam_map):
+    return np.clip(0.58 * img_np + 0.42 * plt_jet_like(cam_map), 0.0, 1.0)
 
 
 def _manual_gradcam(model, target_layer, tensor, target_idx):
@@ -196,13 +195,11 @@ def _manual_gradcam(model, target_layer, tensor, target_idx):
     try:
         model.zero_grad(set_to_none=True)
         out = model(tensor)
-        score = out[0, target_idx]
-        score.backward()
+        out[0, target_idx].backward()
         act = activations["val"][0].detach()
         grad = gradients["val"][0].detach()
         weights = grad.mean(dim=(1, 2), keepdim=True)
-        cam = F.relu((weights * act).sum(dim=0))
-        cam_np = cam.cpu().numpy()
+        cam_np = F.relu((weights * act).sum(dim=0)).cpu().numpy()
     finally:
         h1.remove()
         h2.remove()
@@ -212,10 +209,13 @@ def _manual_gradcam(model, target_layer, tensor, target_idx):
         cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min())
     else:
         cam_np = np.zeros_like(cam_np)
-    return np.array(
-        Image.fromarray((cam_np * 255).astype(np.uint8)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR),
-        dtype=np.float32,
-    ) / 255.0
+    return (
+        np.array(
+            Image.fromarray((cam_np * 255).astype(np.uint8)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR),
+            dtype=np.float32,
+        )
+        / 255.0
+    )
 
 
 def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_choice):
@@ -227,12 +227,11 @@ def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_ch
         inp = tensor.detach().clone().requires_grad_(True)
         if HAS_GRADCAM_LIB:
             try:
-                if method_name == "Grad-CAM++":
-                    cam_cls = GradCAMPlusPlus
-                elif method_name == "LayerCAM":
-                    cam_cls = LayerCAM
-                else:
-                    cam_cls = GradCAM
+                cam_cls = (
+                    GradCAMPlusPlus
+                    if method_name == "Grad-CAM++"
+                    else LayerCAM if method_name == "LayerCAM" else GradCAM
+                )
                 with cam_cls(model=model, target_layers=[target_layer]) as cam_engine:
                     cam_map = cam_engine(input_tensor=inp, targets=[ClassifierOutputTarget(target_idx)])[0]
             except Exception as exc:
@@ -332,8 +331,8 @@ def img_to_b64(img_obj):
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
-def render_centered_3d_lung(dimmed: bool, height: int):
-    opacity = "0.28" if dimmed else "1.0"
+def render_hologram_lung_background(dimmed: bool):
+    opacity = "0.28" if dimmed else "0.96"
     components.html(
         f"""
         <!DOCTYPE html>
@@ -342,121 +341,230 @@ def render_centered_3d_lung(dimmed: bool, height: int):
           <style>
             html, body {{
               margin: 0; padding: 0; overflow: hidden;
-              background: #0b0e14; width: 100%; height: 100%;
-              border-radius: 10px;
-            }}
-            #fallback {{
-              display: none; color: #94a3b8; font-family: sans-serif;
-              font-size: 13px; text-align: center; padding-top: 120px;
+              background: transparent; width: 100%; height: 100%;
             }}
           </style>
         </head>
         <body>
-          <canvas id="stage"></canvas>
-          <div id="fallback">3D preview unavailable in this browser WebGL context.</div>
           <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
           <script>
-            try {{
-              const canvas = document.getElementById('stage');
+            (function () {{
+              const hostDoc = window.parent ? window.parent.document : document;
+              const hostWin = window.parent || window;
+              let canvas = hostDoc.getElementById('lung-holo-bg');
+              if (!canvas) {{
+                canvas = hostDoc.createElement('canvas');
+                canvas.id = 'lung-holo-bg';
+                canvas.style.position = 'fixed';
+                canvas.style.inset = '0';
+                canvas.style.width = '100vw';
+                canvas.style.height = '100vh';
+                canvas.style.zIndex = '0';
+                canvas.style.pointerEvents = 'none';
+                canvas.style.background = '#000000';
+                canvas.style.transition = 'opacity 0.35s ease';
+                hostDoc.body.prepend(canvas);
+              }}
               canvas.style.opacity = '{opacity}';
-              const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true, alpha: false }});
-              renderer.setClearColor(0x0b0e14, 1);
-              renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-              renderer.setSize(window.innerWidth, window.innerHeight);
 
-              const scene = new THREE.Scene();
-              const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.1, 100);
-              camera.position.set(0, 0.2, 10.6);
-
-              scene.add(new THREE.AmbientLight(0x94a3b8, 0.72));
-              const keyLight = new THREE.DirectionalLight(0xf8fafc, 1.2);
-              keyLight.position.set(-4, 6, 7);
-              scene.add(keyLight);
-              const rimLight = new THREE.DirectionalLight(0x64748b, 0.9);
-              rimLight.position.set(5, -2, 3);
-              scene.add(rimLight);
-
-              const modelGroup = new THREE.Group();
-              modelGroup.position.set(0, -0.25, 0);
-              scene.add(modelGroup);
-
-              const lungMat = new THREE.MeshStandardMaterial({{
-                color: 0xb87a72, roughness: 0.62, metalness: 0.06,
-                transparent: true, opacity: 0.65, side: THREE.DoubleSide
-              }});
-              const airwayMat = new THREE.MeshStandardMaterial({{
-                color: 0xcbd5e1, roughness: 0.55, metalness: 0.06
-              }});
-
-              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.20, 2.0, 20, 1, true), airwayMat);
-              trachea.position.y = 1.75;
-              modelGroup.add(trachea);
-
-              for (let i = 0; i < 11; i++) {{
-                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.195, 0.018, 6, 20), airwayMat);
-                ring.rotation.x = Math.PI / 2;
-                ring.position.y = 0.92 + i * 0.15;
-                modelGroup.add(ring);
+              if (hostWin.__lungHoloStop) {{
+                hostWin.__lungHoloStop();
               }}
 
-              function buildLobe(side) {{
+              const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true, alpha: true }});
+              renderer.setClearColor(0x000000, 1);
+              renderer.setPixelRatio(Math.min(hostWin.devicePixelRatio || 1, 2));
+              renderer.setSize(hostWin.innerWidth, hostWin.innerHeight);
+
+              const scene = new THREE.Scene();
+              // Pulled closer so the holographic lungs fill the center like the reference image
+              const camera = new THREE.PerspectiveCamera(38, hostWin.innerWidth / hostWin.innerHeight, 0.1, 100);
+              camera.position.set(0, 0.25, 7.6);
+
+              const root = new THREE.Group();
+              root.position.set(0, -0.35, 0);
+              scene.add(root);
+
+              const wireMat = new THREE.MeshBasicMaterial({{
+                color: 0x8b5cf6,
+                wireframe: true,
+                transparent: true,
+                opacity: 0.34,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              const lobeGlowMat = new THREE.MeshBasicMaterial({{
+                color: 0x5b21b6,
+                transparent: true,
+                opacity: 0.14,
+                side: THREE.DoubleSide,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              const airwayMat = new THREE.MeshBasicMaterial({{
+                color: 0xc084fc,
+                wireframe: true,
+                transparent: true,
+                opacity: 0.65,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              const branchMat = new THREE.MeshBasicMaterial({{
+                color: 0xd8b4fe,
+                transparent: true,
+                opacity: 0.90,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              const coreMat = new THREE.MeshBasicMaterial({{
+                color: 0xf5f3ff,
+                transparent: true,
+                opacity: 0.98,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+              }});
+
+              // Larynx + ribbed trachea
+              const larynxGeo = new THREE.CylinderGeometry(0.46, 0.28, 0.82, 24, 8, true);
+              const lPos = larynxGeo.attributes.position;
+              for (let i = 0; i < lPos.count; i++) {{
+                let x = lPos.getX(i), y = lPos.getY(i), z = lPos.getZ(i);
+                if (y > 0.15) x *= 1.18;
+                z *= 0.78;
+                lPos.setXYZ(i, x, y, z);
+              }}
+              larynxGeo.computeVertexNormals();
+              const larynx = new THREE.Mesh(larynxGeo, airwayMat);
+              larynx.position.y = 2.85;
+              root.add(larynx);
+
+              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.35, 22, 16, true), airwayMat);
+              trachea.position.y = 1.32;
+              root.add(trachea);
+
+              for (let i = 0; i < 14; i++) {{
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.018, 6, 24), branchMat);
+                ring.rotation.x = Math.PI / 2;
+                ring.position.y = 0.28 + i * 0.15;
+                root.add(ring);
+              }}
+
+              const nodes = [];
+              function addBranch(pts, rStart, rEnd, hasNode = false) {{
+                const curve = new THREE.CatmullRomCurve3(pts);
+                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 18, rStart, 10, false), branchMat));
+                root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 14, rStart * 0.48, 8, false), coreMat));
+                if (hasNode) {{
+                  const tip = pts[pts.length - 1];
+                  const node = new THREE.Mesh(new THREE.SphereGeometry(rEnd * 2.4, 10, 10), coreMat.clone());
+                  node.position.copy(tip);
+                  root.add(node);
+                  nodes.push(node);
+                }}
+              }}
+
+              function buildLung(side) {{
                 const isLeft = side === -1;
-                const geo = new THREE.SphereGeometry(1.32, 36, 36);
+                const geo = new THREE.SphereGeometry(1.58, 44, 36);
                 const pos = geo.attributes.position;
                 for (let i = 0; i < pos.count; i++) {{
                   let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-                  y *= 1.45;
-                  const t = (y + 1.9) / 3.8;
-                  const taper = 0.50 + (1 - t) * 0.64;
-                  x *= (isLeft ? 0.78 : 0.86) * taper;
+                  y *= 1.56;
+                  const t = (y + 2.4) / 4.8;
+                  const taper = 0.46 + (1 - t) * 0.70;
+                  x *= (isLeft ? 0.80 : 0.90) * taper;
                   z *= 0.70 * taper;
-                  if (y < -1.25) y = -1.25 + (y + 1.25) * 0.35;
-                  if (isLeft && x > 0.05 && y < 0.2 && y > -1.45) {{
-                    x -= 0.30 * Math.sin(((y + 1.45) / 1.65) * Math.PI);
+                  if (y < -1.25) {{
+                    const b = -1.25 - y;
+                    y = -1.25 - b * 0.35;
+                    x *= 1.0 + b * 0.14;
+                  }}
+                  if (x * side < 0 && y < 0.4 && y > -1.5) {{
+                    x += side * 0.30 * Math.sin(((y + 1.5) / 1.9) * Math.PI);
                   }}
                   pos.setXYZ(i, x, y, z);
                 }}
                 geo.computeVertexNormals();
-                const g = new THREE.Group();
-                g.add(new THREE.Mesh(geo, lungMat));
-                const pts = [
-                  new THREE.Vector3(-side * 0.95, 0.78, 0),
-                  new THREE.Vector3(-side * 0.42, 0.40, 0.02),
-                  new THREE.Vector3(0.0, 0.0, 0.04),
-                  new THREE.Vector3(side * 0.28, -0.72, -0.04)
-                ];
-                g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 18, 0.05, 8, false), airwayMat));
-                g.position.set(side * 1.20, -0.25, 0);
-                return g;
+
+                const lobe = new THREE.Group();
+                lobe.add(new THREE.Mesh(geo, wireMat));
+                lobe.add(new THREE.Mesh(geo, lobeGlowMat));
+                lobe.position.set(side * 1.48, -0.42, 0);
+                root.add(lobe);
+
+                addBranch([
+                  new THREE.Vector3(0, 0.22, 0),
+                  new THREE.Vector3(side * 0.56, -0.08, 0.02),
+                  new THREE.Vector3(side * 1.12, -0.38, 0.0),
+                  new THREE.Vector3(side * 1.48, -0.88, -0.05)
+                ], 0.11, 0.06, false);
+
+                addBranch([
+                  new THREE.Vector3(side * 0.85, -0.22, 0.02),
+                  new THREE.Vector3(side * 1.18, 0.32, 0.08),
+                  new THREE.Vector3(side * 1.42, 0.78, 0.02)
+                ], 0.056, 0.03, true);
+
+                addBranch([
+                  new THREE.Vector3(side * 1.14, -0.38, 0.0),
+                  new THREE.Vector3(side * 1.82, -0.34, 0.10),
+                  new THREE.Vector3(side * 2.25, -0.48, 0.02)
+                ], 0.048, 0.026, true);
+
+                addBranch([
+                  new THREE.Vector3(side * 1.42, -0.82, -0.04),
+                  new THREE.Vector3(side * 1.86, -1.32, 0.06),
+                  new THREE.Vector3(side * 2.12, -1.78, -0.02)
+                ], 0.044, 0.024, true);
+
+                addBranch([
+                  new THREE.Vector3(side * 1.42, -0.82, -0.04),
+                  new THREE.Vector3(side * 1.18, -1.48, 0.10),
+                  new THREE.Vector3(side * 1.02, -1.96, 0.04)
+                ], 0.040, 0.024, true);
               }}
 
-              modelGroup.add(buildLobe(-1), buildLobe(1));
-              window.addEventListener('resize', () => {{
-                camera.aspect = window.innerWidth / window.innerHeight;
+              buildLung(-1);
+              buildLung(1);
+
+              const onResize = () => {{
+                camera.aspect = hostWin.innerWidth / hostWin.innerHeight;
                 camera.updateProjectionMatrix();
-                renderer.setSize(window.innerWidth, window.innerHeight);
-              }});
+                renderer.setSize(hostWin.innerWidth, hostWin.innerHeight);
+              }};
+              hostWin.addEventListener('resize', onResize);
 
+              let rafId = 0;
               const clock = new THREE.Clock();
-              function animate() {{
-                requestAnimationFrame(animate);
+              const animate = () => {{
+                rafId = hostWin.requestAnimationFrame(animate);
                 const t = clock.getElapsedTime();
-                modelGroup.rotation.y = t * 0.18;
-                const breath = 1.0 + Math.sin(t * 1.1) * 0.015;
-                modelGroup.scale.set(breath, breath, breath);
+                root.rotation.y = t * 0.24;
+                const breath = 1.0 + Math.sin(t * 1.25) * 0.022;
+                root.scale.set(breath, breath, breath);
+                nodes.forEach((n, i) => {{
+                  n.material.opacity = 0.55 + 0.45 * Math.sin(t * 2.4 + i * 1.2);
+                }});
                 renderer.render(scene, camera);
-              }}
+              }};
               animate();
-            }} catch (e) {{
-              document.getElementById('stage').style.display = 'none';
-              document.getElementById('fallback').style.display = 'block';
-            }}
+
+              hostWin.__lungHoloStop = () => {{
+                hostWin.cancelAnimationFrame(rafId);
+                hostWin.removeEventListener('resize', onResize);
+                renderer.dispose();
+              }};
+            }})();
           </script>
         </body>
         </html>
         """,
-        height=height,
-        scrolling=False,
+        height=0,
+        width=0,
     )
 
 
@@ -559,19 +667,27 @@ def build_patient_report(count_idx, malig_label, flags):
 st.markdown(
     """
     <style>
-    .stApp { background: transparent !important; color: #e2e8f0; }
-    [data-testid="stHeader"] { background: transparent !important; }
-    .block-container { padding-top: 1.0rem; max-width: 1320px; }
-    .topbar { display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; margin-bottom:14px; border-bottom:1px solid #1f242d; }
-    .brand { font-size:16px; font-weight:600; color:#f8fafc; }
-    .brand span { font-size:13px; color:#94a3b8; font-weight:400; margin-left:10px; }
-    .pill { font-size:11px; color:#94a3b8; border:1px solid #262c36; border-radius:4px; padding:3px 8px; background:#11161f; }
-    .panel { background:rgba(15, 20, 29, 0.94); border:1px solid #1f242d; border-radius:8px; padding:14px 16px; margin-bottom:12px; }
-    .label { font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; margin-bottom:4px; }
+    .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+        background: transparent !important;
+        color: #e2e8f0;
+    }
+    .block-container {
+        padding-top: 1.0rem;
+        max-width: 1320px;
+        position: relative;
+        z-index: 2;
+    }
+    .topbar { display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; margin-bottom:14px; border-bottom:1px solid #2b213a; }
+    .brand { font-size:16px; font-weight:600; color:#f5f3ff; }
+    .brand span { font-size:13px; color:#a78bfa; font-weight:400; margin-left:10px; }
+    .pill { font-size:11px; color:#c4b5fd; border:1px solid #4c1d95; border-radius:4px; padding:3px 8px; background:rgba(15, 11, 26, 0.85); }
+    .panel { background:rgba(10, 10, 18, 0.72); backdrop-filter:blur(6px); border:1px solid #2b213a; border-radius:8px; padding:14px 16px; margin-bottom:12px; }
+    .label { font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:#a78bfa; margin-bottom:4px; }
     .title { font-size:21px; font-weight:600; color:#f8fafc; margin:0 0 6px 0; }
-    .flag { background:#2a1417; border:1px solid #7f1d1d; color:#fecaca; border-radius:6px; padding:10px 12px; font-size:13px; margin-bottom:12px; }
-    .warn { background:#221c0e; border:1px solid #5c4b1e; color:#fde68a; border-radius:6px; padding:10px 12px; font-size:12.5px; margin-top:8px; }
+    .flag { background:rgba(45, 20, 23, 0.88); border:1px solid #7f1d1d; color:#fecaca; border-radius:6px; padding:10px 12px; font-size:13px; margin-bottom:12px; }
+    .warn { background:rgba(34, 28, 14, 0.88); border:1px solid #5c4b1e; color:#fde68a; border-radius:6px; padding:10px 12px; font-size:12.5px; margin-top:8px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+    div[data-testid="stFileUploader"] { background:rgba(10, 10, 18, 0.72); backdrop-filter:blur(6px); border-radius:8px; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -593,15 +709,15 @@ preprocess = transforms.Compose([
 uploaded = st.file_uploader("Upload one 2D axial lung CT slice (PNG or JPG)", type=["png", "jpg", "jpeg"])
 input_img = Image.open(uploaded).convert("RGB") if uploaded is not None else None
 
-render_centered_3d_lung(dimmed=(input_img is not None), height=(190 if input_img is not None else 330))
+render_hologram_lung_background(dimmed=(input_img is not None))
 
 if input_img is None:
     st.markdown(
         """
-        <div class="panel" style="max-width:640px;margin:8px auto 12px auto;text-align:center;">
+        <div class="panel" style="max-width:580px;margin:34vh auto 14px auto;text-align:center;">
             <div class="label">Idle Workstation</div>
             <div class="title">Upload a 2D axial CT slice to begin</div>
-            <div style="font-size:13px;color:#94a3b8;">
+            <div style="font-size:13px;color:#cbd5e1;">
                 Green outlines show U-Net contour estimates; heatmaps remain secondary classifier context.
             </div>
         </div>
