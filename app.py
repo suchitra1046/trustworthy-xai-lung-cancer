@@ -11,10 +11,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from pytorch_grad_cam import GradCAM, GradCAMPlusPlus, LayerCAM
-from pytorch_grad_cam.utils.image import show_cam_on_image
-from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
 from torchvision import models, transforms
+
+try:
+    from pytorch_grad_cam import GradCAM, GradCAMPlusPlus, LayerCAM
+    from pytorch_grad_cam.utils.image import show_cam_on_image
+    from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
+
+    HAS_GRADCAM_LIB = True
+except Exception:
+    HAS_GRADCAM_LIB = False
 
 APP_TITLE = "NodulLens"
 APP_SUBTITLE = "Explainable Lung CT Workstation"
@@ -159,16 +165,109 @@ def load_models():
     except Exception:
         unet = None
 
-    return m2.to(DEVICE), m3, unet
+    return m2.to(DEVICE), (m3.to(DEVICE) if m3 else None), (unet.to(DEVICE) if unet else None)
 
 
-def build_cam(model, method_name):
-    target_layers = [model.layer4[-1]]
-    if method_name == "Grad-CAM++":
-        return GradCAMPlusPlus(model=model, target_layers=target_layers)
-    if method_name == "LayerCAM":
-        return LayerCAM(model=model, target_layers=target_layers)
-    return GradCAM(model=model, target_layers=target_layers)
+def _fallback_overlay(img_np, cam_map):
+    cmap = plt_jet_like(cam_map)
+    return np.clip(0.58 * img_np + 0.42 * cmap, 0.0, 1.0)
+
+
+def plt_jet_like(cam_map):
+    x = np.clip(cam_map, 0.0, 1.0)
+    r = np.clip(1.5 - np.abs(4.0 * x - 3.0), 0.0, 1.0)
+    g = np.clip(1.5 - np.abs(4.0 * x - 2.0), 0.0, 1.0)
+    b = np.clip(1.5 - np.abs(4.0 * x - 1.0), 0.0, 1.0)
+    return np.stack([r, g, b], axis=-1)
+
+
+def _manual_gradcam(model, target_layer, tensor, target_idx):
+    activations = {}
+    gradients = {}
+
+    def fwd_hook(_, __, output):
+        activations["val"] = output
+
+    def bwd_hook(_, __, grad_output):
+        gradients["val"] = grad_output[0]
+
+    h1 = target_layer.register_forward_hook(fwd_hook)
+    h2 = target_layer.register_full_backward_hook(bwd_hook)
+    try:
+        model.zero_grad(set_to_none=True)
+        out = model(tensor)
+        score = out[0, target_idx]
+        score.backward()
+        act = activations["val"][0].detach()
+        grad = gradients["val"][0].detach()
+        weights = grad.mean(dim=(1, 2), keepdim=True)
+        cam = F.relu((weights * act).sum(dim=0))
+        cam_np = cam.cpu().numpy()
+    finally:
+        h1.remove()
+        h2.remove()
+        model.zero_grad(set_to_none=True)
+
+    if cam_np.max() > cam_np.min():
+        cam_np = (cam_np - cam_np.min()) / (cam_np.max() - cam_np.min())
+    else:
+        cam_np = np.zeros_like(cam_np)
+    return np.array(
+        Image.fromarray((cam_np * 255).astype(np.uint8)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR),
+        dtype=np.float32,
+    ) / 255.0
+
+
+def compute_cam_overlay(model, img_np, tensor, target_idx, method_name, layer_choice):
+    target_layer = model.layer3[-1] if layer_choice == "layer3 (24x24)" else model.layer4[-1]
+    cam_map = None
+    err = None
+
+    with torch.enable_grad():
+        inp = tensor.detach().clone().requires_grad_(True)
+        if HAS_GRADCAM_LIB:
+            try:
+                if method_name == "Grad-CAM++":
+                    cam_cls = GradCAMPlusPlus
+                elif method_name == "LayerCAM":
+                    cam_cls = LayerCAM
+                else:
+                    cam_cls = GradCAM
+                with cam_cls(model=model, target_layers=[target_layer]) as cam_engine:
+                    cam_map = cam_engine(input_tensor=inp, targets=[ClassifierOutputTarget(target_idx)])[0]
+            except Exception as exc:
+                err = str(exc)
+
+        if cam_map is None or not np.isfinite(cam_map).any() or float(np.max(cam_map)) == 0.0:
+            try:
+                cam_map = _manual_gradcam(model, target_layer, inp, target_idx)
+            except Exception as exc:
+                err = str(exc)
+
+    if cam_map is None:
+        cam_map = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
+
+    cam_map = np.nan_to_num(cam_map.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if cam_map.shape != (IMG_SIZE, IMG_SIZE):
+        cam_map = (
+            np.array(
+                Image.fromarray((np.clip(cam_map, 0, 1) * 255).astype(np.uint8)).resize(
+                    (IMG_SIZE, IMG_SIZE), Image.BILINEAR
+                ),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
+
+    if HAS_GRADCAM_LIB:
+        try:
+            overlay = show_cam_on_image(np.clip(img_np, 0.0, 1.0), np.clip(cam_map, 0.0, 1.0), use_rgb=True)
+        except Exception:
+            overlay = _fallback_overlay(img_np, cam_map)
+    else:
+        overlay = _fallback_overlay(img_np, cam_map)
+
+    return cam_map, overlay, err
 
 
 def temp_scaled_probs(logits, temperature=TEMPERATURE):
@@ -193,10 +292,9 @@ def run_unet_contour(unet_model, img_pil, threshold=0.5):
         np.array(Image.fromarray(mask_bin * 255).resize((IMG_SIZE, IMG_SIZE), Image.NEAREST)) > 127
     )
 
-    # Crisp contour outline instead of heavy solid fill
-    eroded = np.array(
-        Image.fromarray(mask_full.astype(np.uint8) * 255).filter(Image.MinFilter(3))
-    ) > 127
+    eroded = (
+        np.array(Image.fromarray(mask_full.astype(np.uint8) * 255).filter(Image.MinFilter(3))) > 127
+    )
     contour = np.logical_and(mask_full, np.logical_not(eroded))
 
     base_rgb = np.array(img_pil.resize((IMG_SIZE, IMG_SIZE)), dtype=np.float32) / 255.0
@@ -234,8 +332,8 @@ def img_to_b64(img_obj):
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
-def render_centered_3d_lung(dimmed: bool):
-    opacity = "0.22" if dimmed else "0.95"
+def render_centered_3d_lung(dimmed: bool, height: int):
+    opacity = "0.28" if dimmed else "1.0"
     components.html(
         f"""
         <!DOCTYPE html>
@@ -244,160 +342,128 @@ def render_centered_3d_lung(dimmed: bool):
           <style>
             html, body {{
               margin: 0; padding: 0; overflow: hidden;
-              background: transparent; width: 100%; height: 100%;
+              background: #0b0e14; width: 100%; height: 100%;
+              border-radius: 10px;
+            }}
+            #fallback {{
+              display: none; color: #94a3b8; font-family: sans-serif;
+              font-size: 13px; text-align: center; padding-top: 120px;
             }}
           </style>
         </head>
         <body>
+          <canvas id="stage"></canvas>
+          <div id="fallback">3D preview unavailable in this browser WebGL context.</div>
           <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
           <script>
-            const hostDoc = window.parent ? window.parent.document : document;
-            let bgCanvas = hostDoc.getElementById('lung-3d-bg');
-            if (!bgCanvas) {{
-              bgCanvas = document.createElement('canvas');
-              bgCanvas.id = 'lung-3d-bg';
-              bgCanvas.style.position = 'fixed';
-              bgCanvas.style.top = '0';
-              bgCanvas.style.left = '0';
-              bgCanvas.style.width = '100vw';
-              bgCanvas.style.height = '100vh';
-              bgCanvas.style.zIndex = '-1';
-              bgCanvas.style.pointerEvents = 'none';
-              bgCanvas.style.transition = 'opacity 0.35s ease';
-              hostDoc.body.appendChild(bgCanvas);
-            }}
-            bgCanvas.style.opacity = '{opacity}';
+            try {{
+              const canvas = document.getElementById('stage');
+              canvas.style.opacity = '{opacity}';
+              const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true, alpha: false }});
+              renderer.setClearColor(0x0b0e14, 1);
+              renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+              renderer.setSize(window.innerWidth, window.innerHeight);
 
-            const renderer = new THREE.WebGLRenderer({{ canvas: bgCanvas, antialias: true, alpha: true }});
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-            renderer.setSize(window.parent.innerWidth, window.parent.innerHeight);
+              const scene = new THREE.Scene();
+              const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.1, 100);
+              camera.position.set(0, 0.2, 10.6);
 
-            const scene = new THREE.Scene();
-            const camera = new THREE.PerspectiveCamera(
-              34,
-              window.parent.innerWidth / window.parent.innerHeight,
-              0.1,
-              100
-            );
-            camera.position.set(0, 0.2, 10.6);
+              scene.add(new THREE.AmbientLight(0x94a3b8, 0.72));
+              const keyLight = new THREE.DirectionalLight(0xf8fafc, 1.2);
+              keyLight.position.set(-4, 6, 7);
+              scene.add(keyLight);
+              const rimLight = new THREE.DirectionalLight(0x64748b, 0.9);
+              rimLight.position.set(5, -2, 3);
+              scene.add(rimLight);
 
-            scene.add(new THREE.AmbientLight(0x94a3b8, 0.65));
-            const keyLight = new THREE.DirectionalLight(0xf8fafc, 1.15);
-            keyLight.position.set(-4, 6, 7);
-            scene.add(keyLight);
+              const modelGroup = new THREE.Group();
+              modelGroup.position.set(0, -0.25, 0);
+              scene.add(modelGroup);
 
-            const rimLight = new THREE.DirectionalLight(0x64748b, 0.9);
-            rimLight.position.set(5, -2, 3);
-            scene.add(rimLight);
+              const lungMat = new THREE.MeshStandardMaterial({{
+                color: 0xb87a72, roughness: 0.62, metalness: 0.06,
+                transparent: true, opacity: 0.65, side: THREE.DoubleSide
+              }});
+              const airwayMat = new THREE.MeshStandardMaterial({{
+                color: 0xcbd5e1, roughness: 0.55, metalness: 0.06
+              }});
 
-            const modelGroup = new THREE.Group();
-            modelGroup.position.set(0, -0.25, 0);
-            scene.add(modelGroup);
+              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.20, 2.0, 20, 1, true), airwayMat);
+              trachea.position.y = 1.75;
+              modelGroup.add(trachea);
 
-            const lungMat = new THREE.MeshPhysicalMaterial({{
-              color: 0xb87a72,
-              emissive: 0x261414,
-              emissiveIntensity: 0.25,
-              roughness: 0.62,
-              metalness: 0.05,
-              transparent: true,
-              opacity: 0.56,
-              side: THREE.DoubleSide
-            }});
-
-            const airwayMat = new THREE.MeshStandardMaterial({{
-              color: 0xcbd5e1,
-              roughness: 0.55,
-              metalness: 0.05,
-              transparent: true,
-              opacity: 0.72
-            }});
-
-            const trachea = new THREE.Mesh(
-              new THREE.CylinderGeometry(0.18, 0.20, 2.0, 20, 1, true),
-              airwayMat
-            );
-            trachea.position.y = 1.75;
-            modelGroup.add(trachea);
-
-            for (let i = 0; i < 11; i++) {{
-              const ring = new THREE.Mesh(
-                new THREE.TorusGeometry(0.195, 0.018, 6, 20),
-                airwayMat
-              );
-              ring.rotation.x = Math.PI / 2;
-              ring.position.y = 0.92 + i * 0.15;
-              modelGroup.add(ring);
-            }}
-
-            function buildLobe(side) {{
-              const isLeft = side === -1;
-              const geo = new THREE.SphereGeometry(1.32, 36, 36);
-              const pos = geo.attributes.position;
-              for (let i = 0; i < pos.count; i++) {{
-                let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-                y *= 1.45;
-                const t = (y + 1.9) / 3.8;
-                const taper = 0.50 + (1 - t) * 0.64;
-                x *= (isLeft ? 0.78 : 0.86) * taper;
-                z *= 0.70 * taper;
-                if (y < -1.25) y = -1.25 + (y + 1.25) * 0.35;
-                if (isLeft && x > 0.05 && y < 0.2 && y > -1.45) {{
-                  x -= 0.30 * Math.sin(((y + 1.45) / 1.65) * Math.PI);
-                }}
-                pos.setXYZ(i, x, y, z);
+              for (let i = 0; i < 11; i++) {{
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.195, 0.018, 6, 20), airwayMat);
+                ring.rotation.x = Math.PI / 2;
+                ring.position.y = 0.92 + i * 0.15;
+                modelGroup.add(ring);
               }}
-              geo.computeVertexNormals();
-              const g = new THREE.Group();
-              g.add(new THREE.Mesh(geo, lungMat));
 
-              const pts = [
-                new THREE.Vector3(-side * 0.95, 0.78, 0),
-                new THREE.Vector3(-side * 0.42, 0.40, 0.02),
-                new THREE.Vector3(0.0, 0.0, 0.04),
-                new THREE.Vector3(side * 0.28, -0.72, -0.04)
-              ];
-              g.add(new THREE.Mesh(
-                new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 18, 0.05, 8, false),
-                airwayMat
-              ));
-              g.position.set(side * 1.20, -0.25, 0);
-              return g;
+              function buildLobe(side) {{
+                const isLeft = side === -1;
+                const geo = new THREE.SphereGeometry(1.32, 36, 36);
+                const pos = geo.attributes.position;
+                for (let i = 0; i < pos.count; i++) {{
+                  let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+                  y *= 1.45;
+                  const t = (y + 1.9) / 3.8;
+                  const taper = 0.50 + (1 - t) * 0.64;
+                  x *= (isLeft ? 0.78 : 0.86) * taper;
+                  z *= 0.70 * taper;
+                  if (y < -1.25) y = -1.25 + (y + 1.25) * 0.35;
+                  if (isLeft && x > 0.05 && y < 0.2 && y > -1.45) {{
+                    x -= 0.30 * Math.sin(((y + 1.45) / 1.65) * Math.PI);
+                  }}
+                  pos.setXYZ(i, x, y, z);
+                }}
+                geo.computeVertexNormals();
+                const g = new THREE.Group();
+                g.add(new THREE.Mesh(geo, lungMat));
+                const pts = [
+                  new THREE.Vector3(-side * 0.95, 0.78, 0),
+                  new THREE.Vector3(-side * 0.42, 0.40, 0.02),
+                  new THREE.Vector3(0.0, 0.0, 0.04),
+                  new THREE.Vector3(side * 0.28, -0.72, -0.04)
+                ];
+                g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 18, 0.05, 8, false), airwayMat));
+                g.position.set(side * 1.20, -0.25, 0);
+                return g;
+              }}
+
+              modelGroup.add(buildLobe(-1), buildLobe(1));
+              window.addEventListener('resize', () => {{
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+              }});
+
+              const clock = new THREE.Clock();
+              function animate() {{
+                requestAnimationFrame(animate);
+                const t = clock.getElapsedTime();
+                modelGroup.rotation.y = t * 0.18;
+                const breath = 1.0 + Math.sin(t * 1.1) * 0.015;
+                modelGroup.scale.set(breath, breath, breath);
+                renderer.render(scene, camera);
+              }}
+              animate();
+            }} catch (e) {{
+              document.getElementById('stage').style.display = 'none';
+              document.getElementById('fallback').style.display = 'block';
             }}
-
-            modelGroup.add(buildLobe(-1), buildLobe(1));
-
-            window.parent.addEventListener('resize', () => {{
-              const w = window.parent.innerWidth;
-              const h = window.parent.innerHeight;
-              camera.aspect = w / h;
-              camera.updateProjectionMatrix();
-              renderer.setSize(w, h);
-            }});
-
-            const clock = new THREE.Clock();
-            function animate() {{
-              requestAnimationFrame(animate);
-              const t = clock.getElapsedTime();
-              modelGroup.rotation.y = t * 0.18;
-              const breath = 1.0 + Math.sin(t * 1.1) * 0.015;
-              modelGroup.scale.set(breath, breath, breath);
-              renderer.render(scene, camera);
-            }}
-            animate();
           </script>
         </body>
         </html>
         """,
-        height=0,
-        width=0,
+        height=height,
+        scrolling=False,
     )
 
 
 def build_doctor_report(
     input_img, unet_overlay, overlay_v2, overlay_v3,
     count_label, raw_v2, cal_v2, malig_label, raw_v3, cal_v3,
-    cam_method, iou_v2, hit_v2, iou_v3, hit_v3, flags,
+    cam_method, layer_choice, iou_v2, hit_v2, iou_v3, hit_v3, flags,
 ):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     cards = [f'<div class="card"><img src="data:image/png;base64,{img_to_b64(input_img)}"><p>Single Axial Slice</p></div>']
@@ -407,10 +473,7 @@ def build_doctor_report(
     if overlay_v3 is not None:
         cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v3)}"><p>{cam_method} Context (v3)</p></div>')
 
-    v3_summary = (
-        f"{malig_label} (raw {raw_v3:.1f}%, softened {cal_v3:.1f}%)"
-        if malig_label else "Not run on this slice"
-    )
+    v3_summary = f"{malig_label} (raw {raw_v3:.1f}%, softened {cal_v3:.1f}%)" if malig_label else "Not run on this slice"
     overlap_bits = []
     if iou_v2 is not None:
         overlap_bits.append(f"Spot-count map vs. contour overlap: {iou_v2*100:.1f}% (peak inside contour: {'Yes' if hit_v2 else 'No'})")
@@ -439,20 +502,20 @@ def build_doctor_report(
 <body>
   <button class="no-print" onclick="window.print()" style="float:right;padding:8px 14px;">Print / Save PDF</button>
   <h2>Clinician Note — {APP_TITLE}</h2>
-  <div class="meta">Generated {ts} &bull; Single-slice research aid (not a diagnostic report)</div>
+  <div class="meta">Generated {ts} &bull; Context: {cam_method} ({layer_choice}) &bull; Single-slice research aid</div>
   <div class="grid">{''.join(cards)}</div>
   <div class="box">
     <p><b>What the software is identifying:</b></p>
     <ul>
-      <li><b>Spot-count estimate:</b> {count_label} (raw {raw_v2:.1f}%, softened {cal_v2:.1f}%). This is a rough slice-level count guess, not a complete chest read.</li>
-      <li><b>Cancer-likelihood pattern score:</b> {v3_summary}. Reflects similarity to past LIDC-IDRI cases rated low vs. high suspicion—not pathology.</li>
+      <li><b>Spot-count estimate:</b> {count_label} (raw {raw_v2:.1f}%, softened {cal_v2:.1f}%). Rough slice-level count guess, not a complete chest read.</li>
+      <li><b>Cancer-likelihood pattern score:</b> {v3_summary}. Pattern match vs. LIDC-IDRI suspicion ratings, not pathology.</li>
       <li><b>Contour &amp; overlap:</b> {overlap_text}</li>
     </ul>
     <p><b>What is currently unreliable / limits to watch:</b></p>
     <ul>
-      <li><b>Missed cancers remain possible:</b> Validation had 36 false negatives (0.7737 ROC-AUC); a low-suspicion score cannot rule out malignancy.</li>
-      <li><b>Color maps are not tumor borders:</b> Heatmaps often highlight surrounding lung, vessels, or chest wall rather than the nodule.</li>
-      <li><b>Single-slice blind spot:</b> Nodules on adjacent slices, motion/noise, and prior-scan growth are outside this view.</li>
+      <li><b>Missed cancers remain possible:</b> Validation baseline had 36 false negatives (0.7737 ROC-AUC).</li>
+      <li><b>Color maps are not tumor borders:</b> Context maps often reflect surrounding lung, vessels, or chest wall.</li>
+      <li><b>Single-slice blind spot:</b> Adjacent slices, motion/noise, and prior-scan growth are outside this view.</li>
     </ul>
     <p><b>Required action:</b> Correlate with the full 3D DICOM study, prior imaging, and local/Fleischner follow-up standards.</p>
   </div>
@@ -465,7 +528,7 @@ def build_patient_report(count_idx, malig_label, flags):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     info = patient_content[count_idx]
     note_line = f"<p><b>Extra check requested:</b> A specialist should double-check this slice ({' '.join(flags)})</p>" if flags else ""
-    malig_line = f"<p><b>Pattern note:</b> {malig_label} (this is a computer pattern check, not a cancer diagnosis).</p>" if malig_label else ""
+    malig_line = f"<p><b>Pattern note:</b> {malig_label} (computer pattern check, not a cancer diagnosis).</p>" if malig_label else ""
     return f"""<!DOCTYPE html>
 <html>
 <head>
@@ -488,7 +551,7 @@ def build_patient_report(count_idx, malig_label, flags):
     {note_line}
     <p><b>Questions to ask your doctor:</b> “{info['ask']}”</p>
   </div>
-  <p style="font-size:12px;color:#4b5563;">This research summary cannot diagnose or rule out any condition. Always rely on your care team’s full scan review.</p>
+  <p style="font-size:12px;color:#4b5563;">Research summary only; cannot diagnose or rule out any condition.</p>
 </body>
 </html>"""
 
@@ -496,14 +559,14 @@ def build_patient_report(count_idx, malig_label, flags):
 st.markdown(
     """
     <style>
-    .stApp { background: #0b0e14 !important; color: #e2e8f0; }
+    .stApp { background: transparent !important; color: #e2e8f0; }
     [data-testid="stHeader"] { background: transparent !important; }
-    .block-container { padding-top: 1.2rem; max-width: 1320px; }
-    .topbar { display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; margin-bottom:18px; border-bottom:1px solid #1f242d; }
+    .block-container { padding-top: 1.0rem; max-width: 1320px; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; margin-bottom:14px; border-bottom:1px solid #1f242d; }
     .brand { font-size:16px; font-weight:600; color:#f8fafc; }
     .brand span { font-size:13px; color:#94a3b8; font-weight:400; margin-left:10px; }
     .pill { font-size:11px; color:#94a3b8; border:1px solid #262c36; border-radius:4px; padding:3px 8px; background:#11161f; }
-    .panel { background:rgba(15, 20, 29, 0.92); border:1px solid #1f242d; border-radius:8px; padding:14px 16px; margin-bottom:12px; }
+    .panel { background:rgba(15, 20, 29, 0.94); border:1px solid #1f242d; border-radius:8px; padding:14px 16px; margin-bottom:12px; }
     .label { font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; margin-bottom:4px; }
     .title { font-size:21px; font-weight:600; color:#f8fafc; margin:0 0 6px 0; }
     .flag { background:#2a1417; border:1px solid #7f1d1d; color:#fecaca; border-radius:6px; padding:10px 12px; font-size:13px; margin-bottom:12px; }
@@ -530,35 +593,42 @@ preprocess = transforms.Compose([
 uploaded = st.file_uploader("Upload one 2D axial lung CT slice (PNG or JPG)", type=["png", "jpg", "jpeg"])
 input_img = Image.open(uploaded).convert("RGB") if uploaded is not None else None
 
-render_centered_3d_lung(dimmed=(input_img is not None))
+render_centered_3d_lung(dimmed=(input_img is not None), height=(190 if input_img is not None else 330))
 
 if input_img is None:
     st.markdown(
         """
-        <div class="panel" style="max-width:620px;margin:28vh auto 0 auto;text-align:center;">
+        <div class="panel" style="max-width:640px;margin:8px auto 12px auto;text-align:center;">
             <div class="label">Idle Workstation</div>
             <div class="title">Upload a 2D axial CT slice to begin</div>
             <div style="font-size:13px;color:#94a3b8;">
-                Export one slice from a CT study as PNG or JPG. Green outlines show U-Net contour estimates;
-                heatmaps remain secondary classifier context.
+                Green outlines show U-Net contour estimates; heatmaps remain secondary classifier context.
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    with st.expander("What’s inside the Clinician & Patient reports"):
+        st.markdown(
+            "- **Clinician Audit tab & report:** Plain-language breakdown of spot count vs. suspicion score, "
+            "why heatmaps aren't tumor borders, 0.7737 ROC-AUC / 36 false negatives, and 3D DICOM follow-up.\n"
+            "- **Patient View tab & report:** Reassuring summary, benign/scar context, and questions for the care team."
+        )
     st.stop()
 
 left, right = st.columns([1.3, 1.0], gap="large")
 
 with left:
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
     with c1:
-        cam_method = st.selectbox("Context map (unverified localization)", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
+        cam_method = st.selectbox("Context map", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
     with c2:
-        force_v3 = st.checkbox("Run suspicion check (v3) even if 0 nodules", value=False)
+        layer_choice = st.selectbox("Feature layer", ["layer3 (24x24)", "layer4 (12x12)"], index=0)
+    with c3:
+        force_v3 = st.checkbox("Run v3 even if 0", value=False)
 
     img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
-    img_np = np.array(img_pil, dtype=np.float32) / 255.0
+    img_np = np.clip(np.array(img_pil, dtype=np.float32) / 255.0, 0.0, 1.0)
     tensor = preprocess(img_pil).unsqueeze(0).to(DEVICE)
 
     with torch.no_grad():
@@ -577,14 +647,15 @@ with left:
             cal_malig_probs = temp_scaled_probs(logits_v3, TEMPERATURE)
             malig_idx = int(np.argmax(malig_probs))
 
-    cam_v2 = build_cam(model_v2, cam_method)(input_tensor=tensor, targets=[ClassifierOutputTarget(pred_idx)])[0]
-    overlay_v2 = show_cam_on_image(img_np, cam_v2, use_rgb=True)
+    cam_v2, overlay_v2, err_v2 = compute_cam_overlay(model_v2, img_np, tensor, pred_idx, cam_method, layer_choice)
 
     overlay_v3 = None
     cam_v3 = None
+    err_v3 = None
     if ran_v3 and malig_idx is not None:
-        cam_v3 = build_cam(model_v3, cam_method)(input_tensor=tensor, targets=[ClassifierOutputTarget(malig_idx)])[0]
-        overlay_v3 = show_cam_on_image(img_np, cam_v3, use_rgb=True)
+        cam_v3, overlay_v3, err_v3 = compute_cam_overlay(
+            model_v3, img_np, tensor, malig_idx, cam_method, layer_choice
+        )
 
     unet_overlay, unet_mask, unet_max_p, unet_px = None, None, 0.0, 0
     if model_unet is not None:
@@ -598,7 +669,7 @@ with left:
 
     panels = [("Uploaded Slice", input_img)]
     if unet_overlay is not None:
-        cap = f"U-Net Contour ({unet_px} px)" if unet_px > 0 else f"U-Net Contour (none ≥0.5, max {unet_max_p:.2f})"
+        cap = f"U-Net Contour ({unet_px} px)" if unet_px > 0 else f"U-Net Contour (max {unet_max_p:.2f})"
         panels.append((cap, unet_overlay))
     panels.append((f"{cam_method} Context (v2)", overlay_v2))
     if overlay_v3 is not None:
@@ -609,6 +680,10 @@ with left:
         with col:
             st.image(im, caption=cap, use_container_width=True)
 
+    cam_diag = ""
+    if err_v2 or err_v3:
+        cam_diag = f"<br><span class='mono' style='color:#fca5a5;'>CAM fallback used: {err_v2 or err_v3}</span>"
+
     overlap_msg = (
         f"v2 vs. U-Net IoU: <span class='mono'>{iou_v2*100:.1f}%</span> (hit: <span class='mono'>{hit_v2}</span>)"
         if iou_v2 is not None else "Live IoU: <span class='mono'>N/A</span> (no U-Net contour ≥ 0.5)"
@@ -616,10 +691,10 @@ with left:
     st.markdown(
         f"""
         <div class="panel">
-            <div class="label">Spatial Reading</div>
+            <div class="label">Spatial Reading ({layer_choice})</div>
             <div style="font-size:13px;color:#cbd5e1;">
-                Primary location cue: <b>green U-Net contour</b>. Secondary context: <b>{cam_method}</b> (do not treat as a tumor border).<br>
-                {overlap_msg}
+                Primary location cue: <b>green U-Net contour</b>. Secondary context: <b>{cam_method}</b> (not a tumor border).<br>
+                {overlap_msg}{cam_diag}
             </div>
         </div>
         """,
@@ -659,22 +734,8 @@ with right:
     if flags:
         st.markdown(f'<div class="flag"><b>Human Review Required:</b> {" ".join(flags)}</div>', unsafe_allow_html=True)
 
-    d_col, p_col = st.columns(2)
-    with d_col:
-        doc_html = build_doctor_report(
-            input_img, unet_overlay, overlay_v2, overlay_v3,
-            count_labels[pred_idx], float(probs[pred_idx] * 100), float(cal_probs[pred_idx] * 100),
-            (malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None),
-            (float(malig_probs[malig_idx] * 100) if ran_v3 and malig_probs is not None else 0.0),
-            (float(cal_malig_probs[malig_idx] * 100) if ran_v3 and cal_malig_probs is not None else 0.0),
-            cam_method, iou_v2, hit_v2, iou_v3, hit_v3, flags,
-        )
-        st.download_button("Doctor Report (HTML/PDF)", doc_html.encode("utf-8"), "nodullens_doctor_report.html", "text/html", use_container_width=True)
-    with p_col:
-        pat_html = build_patient_report(pred_idx, malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None, flags)
-        st.download_button("Patient Report (HTML/PDF)", pat_html.encode("utf-8"), "nodullens_patient_report.html", "text/html", use_container_width=True)
-
     t_pat, t_doc = st.tabs(["Patient View", "Clinician Audit"])
+
     with t_pat:
         info = patient_content[pred_idx]
         st.markdown(
@@ -688,6 +749,19 @@ with right:
             """,
             unsafe_allow_html=True,
         )
+        pat_html = build_patient_report(
+            pred_idx,
+            malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None,
+            flags,
+        )
+        st.download_button(
+            "Download Patient Report (HTML/PDF)",
+            pat_html.encode("utf-8"),
+            "nodullens_patient_report.html",
+            "text/html",
+            use_container_width=True,
+        )
+
     with t_doc:
         for i, name in enumerate(count_labels):
             st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}% raw | {cal_probs[i]*100:.1f}% softened")
@@ -702,4 +776,19 @@ with right:
             </div>
             """,
             unsafe_allow_html=True,
+        )
+        doc_html = build_doctor_report(
+            input_img, unet_overlay, overlay_v2, overlay_v3,
+            count_labels[pred_idx], float(probs[pred_idx] * 100), float(cal_probs[pred_idx] * 100),
+            (malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None),
+            (float(malig_probs[malig_idx] * 100) if ran_v3 and malig_probs is not None else 0.0),
+            (float(cal_malig_probs[malig_idx] * 100) if ran_v3 and cal_malig_probs is not None else 0.0),
+            cam_method, layer_choice, iou_v2, hit_v2, iou_v3, hit_v3, flags,
+        )
+        st.download_button(
+            "Download Clinician Report (HTML/PDF)",
+            doc_html.encode("utf-8"),
+            "nodullens_doctor_report.html",
+            "text/html",
+            use_container_width=True,
         )
