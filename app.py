@@ -37,7 +37,7 @@ V3_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/d
 UNET_PATH = "unet_best.pth"
 UNET_URL = "https://github.com/suchitra1046/trustworthy-xai-lung-cancer/releases/download/v1.0/unet_best.pth"
 
-IMG_SIZE = 256
+IMG_SIZE = 384
 TEMPERATURE = 2.0
 DEVICE = torch.device("cpu")
 
@@ -126,7 +126,7 @@ def _safe_load_state_dict(path):
 @st.cache_resource
 def load_models():
     if not os.path.exists(V2_PATH):
-        with st.spinner("Downloading nodule-count weights..."):
+        with st.spinner("Downloading v2 nodule-count weights..."):
             urllib.request.urlretrieve(V2_URL, V2_PATH)
     m2 = models.resnet18(weights=None)
     m2.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m2.fc.in_features, 3))
@@ -276,11 +276,11 @@ def analyze_cam_region(cam_map, unet_mask):
     my, mx = np.unravel_index(np.argmax(cam_map), cam_map.shape)
     ny, nx = my / float(IMG_SIZE), mx / float(IMG_SIZE)
     if 0.35 <= nx <= 0.65 and 0.35 <= ny <= 0.65:
-        zone = "central chest / airway area"
+        zone = "central chest / hilum"
     elif nx < 0.25 or nx > 0.75 or ny < 0.22 or ny > 0.82:
-        zone = "outer rib / chest-wall edge"
+        zone = "peripheral chest wall / rib margin"
     else:
-        zone = "lung field"
+        zone = "lung parenchyma"
     in_contour = bool(unet_mask is not None and unet_mask.any() and unet_mask[my, mx])
     iou = None
     if unet_mask is not None and unet_mask.any():
@@ -292,53 +292,54 @@ def analyze_cam_region(cam_map, unet_mask):
 
 def build_clinician_reasons(
     pred_idx, probs, cal_probs, ran_v3, malig_idx, malig_probs, cal_malig_probs,
-    unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method,
+    unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method, layer_choice,
 ):
     reasons = []
     order = np.argsort(cal_probs)[::-1]
     gap_count = float((cal_probs[order[0]] - cal_probs[order[1]]) * 100.0)
-    count_certainty = "clear preference" if gap_count >= 20 else "close call"
+    certainty = "clear lead" if gap_count >= 20 else "close split"
     reasons.append(
-        f"<b>Spot-count reading:</b> Leans toward <i>{count_labels[pred_idx]}</i> ({count_certainty} over "
-        f"<i>{count_labels[order[1]]}</i> by {gap_count:.1f} percentage points). Because this check looks at "
-        f"the whole slice rather than measuring spots, vessel shadows and slice thickness can sway it."
+        f"<b>Nodule count (v2):</b> Favors <i>{count_labels[pred_idx]}</i> ({certainty} over "
+        f"<i>{count_labels[order[1]]}</i> by {gap_count:.1f} pts; raw {probs[pred_idx]*100:.1f}%, "
+        f"calibrated {cal_probs[pred_idx]*100:.1f}%). Whole-slice screening remains sensitive to "
+        f"vascular shadows and adjacent-slice volume."
     )
 
     if ran_v3 and malig_idx is not None and cal_malig_probs is not None:
         gap_susp = abs(float(cal_malig_probs[1] - cal_malig_probs[0])) * 100.0
-        strength = "stronger match" if gap_susp >= 25 else "borderline match"
+        strength = "distinct separation" if gap_susp >= 25 else "borderline separation"
         reasons.append(
-            f"<b>Suspicion reading:</b> Pattern resembles <i>{malig_labels[malig_idx]}</i> ({strength}, "
-            f"{gap_susp:.1f}-point gap). This is a similarity check against past scan ratings—not pathology—and "
-            f"known misses mean a low score cannot clear a patient."
+            f"<b>Benign vs. malignant pattern (v3):</b> <i>{malig_labels[malig_idx]}</i> "
+            f"({strength}, {gap_susp:.1f}-pt gap; raw {malig_probs[malig_idx]*100:.1f}%, "
+            f"calibrated {cal_malig_probs[malig_idx]*100:.1f}%). Reflects LIDC-IDRI appearance "
+            f"similarity rather than histopathology; 36 false negatives occurred on validation."
         )
     else:
         reasons.append(
-            "<b>Suspicion reading:</b> Not run because no spot was estimated on this slice and extra checking was off."
+            "<b>Benign vs. malignant pattern (v3):</b> Not run because 0 nodules were estimated on this slice."
         )
 
     if unet_px > 0:
         reasons.append(
-            f"<b>Outline check:</b> Highlighted a <b>{unet_px}-pixel</b> region (peak strength {unet_max_p:.2f}), "
-            f"giving the team a concrete spot to verify on adjacent slices."
+            f"<b>U-Net contour:</b> Segmented {unet_px} px (peak {unet_max_p:.2f}), providing a "
+            f"candidate boundary to correlate across adjacent slices."
         )
     else:
         reasons.append(
-            f"<b>Outline check:</b> No clear border crossed the cutoff (peak strength {unet_max_p:.2f}). "
-            f"Either the slice has no visible spot, the spot is faint or cut off by windowing, or it sits on a "
-            f"neighboring slice—so a human read is required."
+            f"<b>U-Net contour:</b> No mask crossed 0.50 (peak {unet_max_p:.2f}). A missing contour "
+            f"can reflect a truly clear slice, subtle sub-threshold opacity, or windowing limits—triggering human review."
         )
 
     loc = (
-        f"The {cam_method} shading is strongest in the <b>{cam_diag_v2['zone']}</b> "
-        f"({'inside the green outline' if cam_diag_v2['in_contour'] else 'outside the green outline'})."
+        f"{cam_method} ({layer_choice}) peaks in <b>{cam_diag_v2['zone']}</b> "
+        f"({'inside U-Net contour' if cam_diag_v2['in_contour'] else 'outside U-Net contour'})."
     )
     if cam_diag_v3 is not None:
         loc += (
-            f" The suspicion shading peaks in the <b>{cam_diag_v3['zone']}</b> "
-            f"({'inside the outline' if cam_diag_v3['in_contour'] else 'outside the outline'})."
+            f" Suspicion map peaks in <b>{cam_diag_v3['zone']}</b> "
+            f"({'inside contour' if cam_diag_v3['in_contour'] else 'outside contour'})."
         )
-    reasons.append(f"<b>Where the shading landed:</b> {loc}")
+    reasons.append(f"<b>Spatial alignment:</b> {loc}")
     return reasons
 
 
@@ -542,31 +543,31 @@ def render_holographic_lungs(dimmed: bool):
 
 def build_doctor_report(
     input_img, unet_overlay, overlay_v2, overlay_v3,
-    count_label, prob_v2, malig_label, prob_v3,
-    cam_method, cam_diag_v2, reasons, flags,
+    count_label, raw_v2, cal_v2, malig_label, raw_v3, cal_v3,
+    cam_method, layer_choice, cam_diag_v2, reasons, flags,
 ):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     cards = [f'<div class="card"><img src="data:image/png;base64,{img_to_b64(input_img)}"><p>Single Axial Slice</p></div>']
     if unet_overlay is not None:
-        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(unet_overlay)}"><p>Green Outline</p></div>')
-    cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v2)}"><p>{cam_method} (Count)</p></div>')
+        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(unet_overlay)}"><p>U-Net Contour</p></div>')
+    cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v2)}"><p>{cam_method} (v2)</p></div>')
     if overlay_v3 is not None:
-        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v3)}"><p>{cam_method} (Suspicion)</p></div>')
+        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v3)}"><p>{cam_method} (v3)</p></div>')
     reasons_li = "".join(f"<li>{r}</li>" for r in reasons)
-    overlap_str = f"{cam_diag_v2['iou']*100:.1f}%" if cam_diag_v2["iou"] is not None else "No outline on slice"
+    iou_str = f"{cam_diag_v2['iou']*100:.1f}%" if cam_diag_v2["iou"] is not None else "N/A"
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>NodulLens Clinician Note</title>
 <style>body{{font-family:sans-serif;max-width:960px;margin:24px auto;padding:0 20px;color:#111827;}}
 .grid{{display:flex;gap:12px;flex-wrap:wrap;}}.card{{flex:1;min-width:190px;border:1px solid #d1d5db;border-radius:6px;padding:8px;text-align:center;}}
 .card img{{width:100%;border-radius:4px;}}.box{{background:#f9fafb;border:1px solid #d1d5db;border-radius:6px;padding:14px;margin-top:14px;}}
 @media print{{.no-print{{display:none;}}}}</style></head><body>
 <button class="no-print" onclick="window.print()" style="float:right;padding:8px 14px;">Print / Save PDF</button>
-<h2>Clinician Note — {APP_TITLE}</h2><p style="color:#4b5563;font-size:13px;">Generated {ts} &bull; Shading: {cam_method} &bull; Outline overlap: {overlap_str}</p>
+<h2>Clinician Note — {APP_TITLE}</h2><p style="color:#4b5563;font-size:13px;">Generated {ts} &bull; {cam_method} ({layer_choice}) &bull; IoU: {iou_str}</p>
 <div class="grid">{''.join(cards)}</div>
 <div class="box">
-  <p><b>Summary:</b> {count_label} ({prob_v2:.1f}%) &bull; Suspicion: {malig_label or 'Not run'}{f' ({prob_v3:.1f}%)' if malig_label else ''}</p>
+  <p><b>Summary:</b> {count_label} (raw {raw_v2:.1f}%, calibrated {cal_v2:.1f}%) &bull; Suspicion: {malig_label or 'Not run'}{f' (raw {raw_v3:.1f}%, calibrated {cal_v3:.1f}%)' if malig_label else ''}</p>
   <ul>{reasons_li}</ul>
   {f"<p><b>Flags:</b> {' '.join(flags)}</p>" if flags else ""}
-  <p><b>Next step:</b> Review the full 3D scan, prior comparisons, and local clinical guidelines before acting.</p>
+  <p><b>Clinical action:</b> Correlate with full 3D DICOM study, prior scans, and institutional guidelines.</p>
 </div></body></html>"""
 
 
@@ -589,9 +590,10 @@ st.markdown(
     <style>
     .stApp,[data-testid="stAppViewContainer"],[data-testid="stHeader"]{background:transparent!important;color:#e2e8f0;}
     .block-container{padding-top:1rem;max-width:1360px;position:relative;z-index:2;}
-    .topbar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid #2b213a;}
-    .brand{grid-column:2;text-align:center;font-size:20px;font-weight:600;color:#f5f3ff;}
-    .brand span{display:block;font-size:12.5px;color:#a78bfa;font-weight:400;margin-top:2px;}
+    .topbar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid rgba(139,92,246,0.28);}
+    .brand{grid-column:2;text-align:center;line-height:1.15;}
+    .brand-title{font-size:28px;font-weight:700;letter-spacing:0.08em;background:linear-gradient(90deg,#f5f3ff 0%,#c4b5fd 52%,#8b5cf6 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+    .brand-sub{display:block;font-size:11.5px;letter-spacing:0.16em;text-transform:uppercase;color:#a78bfa;margin-top:4px;font-weight:500;}
     .pill-wrap{grid-column:3;justify-self:end;}
     .pill{font-size:11px;color:#c4b5fd;border:1px solid #4c1d95;border-radius:999px;padding:4px 10px;background:rgba(15,11,26,0.85);}
     .panel{background:rgba(12,12,22,0.78);backdrop-filter:blur(8px);border:1px solid #2a243b;border-radius:10px;padding:14px 16px;margin-bottom:12px;}
@@ -607,7 +609,7 @@ st.markdown(
 )
 
 st.markdown(
-    f'<div class="topbar"><div class="brand">{APP_TITLE}<span>{APP_SUBTITLE}</span></div><div class="pill-wrap"><div class="pill">Research Prototype &bull; Single-Slice Upload</div></div></div>',
+    f'<div class="topbar"><div class="brand"><div class="brand-title">{APP_TITLE}</div><span class="brand-sub">{APP_SUBTITLE}</span></div><div class="pill-wrap"><div class="pill">Research Prototype &bull; Single-Slice Upload</div></div></div>',
     unsafe_allow_html=True,
 )
 
@@ -623,17 +625,18 @@ if input_img is None:
             f"""
             <div class="panel">
                 <div class="label">Pipeline Status</div>
-                <div class="status-row"><span>Outline Check</span><span class="badge">{'READY' if model_unet else 'OFF'}</span></div>
-                <div class="status-row"><span>Spot Count</span><span class="badge">READY</span></div>
-                <div class="status-row"><span>Suspicion Check</span><span class="badge">{'READY' if model_v3 else 'OFF'}</span></div>
-                <div class="status-row"><span>Shading Map</span><span class="badge">READY</span></div>
+                <div class="status-row"><span>U-Net Contour</span><span class="badge">{'READY' if model_unet else 'FALLBACK'}</span></div>
+                <div class="status-row"><span>v2 Nodule Count</span><span class="badge">READY</span></div>
+                <div class="status-row"><span>v3 Suspicion</span><span class="badge">{'READY' if model_v3 else 'OFF'}</span></div>
+                <div class="status-row"><span>Grad-CAM Context</span><span class="badge">READY</span></div>
             </div>
             <div class="panel">
-                <div class="label">Known Guardrails</div>
+                <div class="label">Model Calibration &amp; Metrics</div>
                 <div style="font-size:13px;color:#cbd5e1;line-height:1.55;">
-                    Missed cancers remain possible on validation (36 misses).<br>
-                    Slice size: <b>256×256</b> &bull; Detail pass: <b>outer/mid</b><br>
-                    Color shading is context, not a tumor border.
+                    Validation Baseline: <b>0.7737 ROC-AUC</b><br>
+                    False Negatives: <b>36</b> (LIDC-IDRI validation)<br>
+                    Resolution: <b>384×384</b> &bull; Feature Layer: <b>layer3</b><br>
+                    Segmentation Framework: <b>UNet + Focal-Tversky</b>
                 </div>
             </div>
             """,
@@ -644,9 +647,9 @@ if input_img is None:
         st.markdown(
             """
             <div class="panel" style="text-align:center;">
-                <div class="label">Idle Workstation</div>
-                <div class="title">Upload a CT slice to inspect outlines &amp; notes</div>
-                <div style="font-size:12.5px;color:#94a3b8;">Rotating holographic lung preview; panels dim once uploaded.</div>
+                <div class="label">Workstation Standby</div>
+                <div class="title">Single-Slice Axial CT Intake</div>
+                <div style="font-size:12.5px;color:#94a3b8;">PNG / JPG up to 200 MB &bull; 384×384 normalization</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -656,13 +659,13 @@ if input_img is None:
             """
             <div class="panel">
                 <div class="label">Clinician Audit &amp; Report (Preview)</div>
-                <div style="font-size:13px;color:#cbd5e1;">Plain-language reasoning, outline vs. shading checks, and 3D scan follow-up.</div>
+                <div style="font-size:13px;color:#cbd5e1;">Count &amp; suspicion reasoning, contour/heatmap overlap, IoU audit, and 3D DICOM follow-up.</div>
             </div>
             <div class="panel">
                 <div class="label">Patient View &amp; Report (Preview)</div>
-                <div style="font-size:13px;color:#cbd5e1;">Reassuring summary, benign scar context, and questions for your doctor.</div>
+                <div style="font-size:13px;color:#cbd5e1;">Plain-language summary, benign scar vs. nodule context, and care-team questions.</div>
             </div>
-            <div class="flag"><b>Human Review Required:</b> Research aid only; never a standalone diagnosis.</div>
+            <div class="flag"><b>Human Review Required:</b> Single-slice research prototype. Not for standalone diagnostic use.</div>
             """,
             unsafe_allow_html=True,
         )
@@ -679,9 +682,9 @@ preprocess = transforms.Compose([
 left, right = st.columns([1.3, 1.0], gap="large")
 with left:
     c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
-    cam_method = c1.selectbox("Shading map", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
-    layer_choice = c2.selectbox("Detail level", ["layer4 (12x12)", "layer3 (24x24)"], index=0)
-    force_v3 = c3.checkbox("Check suspicion even if 0", value=False)
+    cam_method = c1.selectbox("Context map", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
+    layer_choice = c2.selectbox("Feature layer", ["layer3 (24x24)", "layer4 (12x12)"], index=0)
+    force_v3 = c3.checkbox("Run v3 even if 0", value=False)
 
     img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
     img_np = np.clip(np.array(img_pil, dtype=np.float32) / 255.0, 0.0, 1.0)
@@ -720,20 +723,21 @@ with left:
 
     panels = [("Uploaded Slice", input_img)]
     if unet_overlay is not None:
-        panels.append((f"Green Outline ({unet_px} px)" if unet_px > 0 else f"Green Outline (peak {unet_max_p:.2f})", unet_overlay))
-    panels.append((f"{cam_method} (Count)", overlay_v2))
+        panels.append((f"U-Net Contour ({unet_px} px)" if unet_px > 0 else f"U-Net Contour (peak {unet_max_p:.2f})", unet_overlay))
+    panels.append((f"{cam_method} (v2)", overlay_v2))
     if overlay_v3 is not None:
-        panels.append((f"{cam_method} (Suspicion)", overlay_v3))
+        panels.append((f"{cam_method} (v3)", overlay_v3))
     for col, (cap, im) in zip(st.columns(len(panels)), panels):
         col.image(im, caption=cap, use_container_width=True)
 
+    iou_label = f"IoU {cam_diag_v2['iou']*100:.1f}%, inside={cam_diag_v2['in_contour']}" if cam_diag_v2["iou"] is not None else "no contour ≥0.5"
     st.markdown(
         f"""
         <div class="panel">
-            <div class="label">Shading Legend (Context Only)</div>
+            <div class="label">Heatmap Legend (Context Only)</div>
             <div style="font-size:13px;color:#cbd5e1;">
-                <b>Red/Yellow</b> = strongest pull toward the current guess &bull; <b>Cyan/Blue</b> = weak influence.
-                Primary border check: <b>green outline</b> ({f'overlap {cam_diag_v2["iou"]*100:.1f}%, peak inside={cam_diag_v2["in_contour"]}' if cam_diag_v2["iou"] is not None else 'no outline on slice'}).
+                <b>Red/Yellow</b> = strongest positive pull &bull; <b>Cyan/Blue</b> = low influence.
+                Contour alignment: <b>green U-Net outline</b> ({iou_label}).
             </div>
         </div>
         """,
@@ -743,27 +747,33 @@ with left:
 with right:
     flags = []
     if unet_px == 0:
-        flags.append("No clear outline on this slice.")
+        flags.append("No U-Net contour detected on this slice.")
     if cal_probs[pred_idx] < 0.60:
-        flags.append("Low confidence on spot count.")
+        flags.append("Low confidence on nodule count.")
     if ran_v3 and cal_malig_probs is not None and cal_malig_probs[malig_idx] < 0.65:
-        flags.append("Borderline suspicion reading.")
+        flags.append("Borderline benign/malignant suspicion score.")
 
     reasons = build_clinician_reasons(
         pred_idx, probs, cal_probs, ran_v3, malig_idx, malig_probs, cal_malig_probs,
-        unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method,
+        unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method, layer_choice,
     )
 
     malig_text = (
-        f"{malig_labels[malig_idx]} ({cal_malig_probs[malig_idx]*100:.1f}%)"
+        f"{malig_labels[malig_idx]} ({probs[pred_idx]*100:.1f}% raw / {cal_malig_probs[malig_idx]*100:.1f}% cal)"
         if ran_v3 and malig_idx is not None else "Not run on this slice"
     )
+    if ran_v3 and malig_idx is not None and malig_probs is not None and cal_malig_probs is not None:
+        malig_text = f"{malig_labels[malig_idx]} ({malig_probs[malig_idx]*100:.1f}% raw / {cal_malig_probs[malig_idx]*100:.1f}% cal)"
+
     st.markdown(
         f"""
         <div class="panel">
             <div class="label">Slice Triage Output (Not a Diagnosis)</div>
             <div class="title">{count_labels[pred_idx]}</div>
-            <div style="font-size:13px;color:#cbd5e1;">Spot count: <b>{cal_probs[pred_idx]*100:.1f}%</b><br>Suspicion: <b>{malig_text}</b></div>
+            <div style="font-size:13px;color:#cbd5e1;">
+                Count: <b>{probs[pred_idx]*100:.1f}% raw</b> ({cal_probs[pred_idx]*100:.1f}% cal)<br>
+                Suspicion: <b>{malig_text}</b>
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -776,7 +786,7 @@ with right:
         info = patient_content[pred_idx]
         st.markdown(
             f'<div class="panel"><div class="label">Summary</div><b>{info["summary"]}</b><br><br>{info["explain"]}'
-            f'<div class="label" style="margin-top:10px;">Ask Your Doctor</div>“{info["ask"]}”</div>',
+            f'<div class="label" style="margin-top:10px;">Questions for Your Care Team</div>“{info["ask"]}”</div>',
             unsafe_allow_html=True,
         )
         pat_html = build_patient_report(pred_idx, malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None, flags)
@@ -784,26 +794,27 @@ with right:
 
     with t_doc:
         for i, name in enumerate(count_labels):
-            st.progress(float(cal_probs[i]), text=f"{name}: {cal_probs[i]*100:.1f}%")
-        if ran_v3 and cal_malig_probs is not None:
+            st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}% raw | {cal_probs[i]*100:.1f}% cal")
+        if ran_v3 and malig_probs is not None and cal_malig_probs is not None:
             for i, name in enumerate(malig_labels):
-                st.progress(float(cal_malig_probs[i]), text=f"{name}: {cal_malig_probs[i]*100:.1f}%")
+                st.progress(float(malig_probs[i]), text=f"{name}: {malig_probs[i]*100:.1f}% raw | {cal_malig_probs[i]*100:.1f}% cal")
 
         st.markdown(
-            '<div class="panel"><div class="label">Clinical Reasoning</div><ul style="margin:6px 0 0 18px;font-size:13px;line-height:1.55;">'
+            '<div class="panel"><div class="label">Clinician Audit &amp; Reasoning</div><ul style="margin:6px 0 0 18px;font-size:13px;line-height:1.55;">'
             + "".join(f"<li>{r}</li>" for r in reasons)
             + "</ul></div>",
             unsafe_allow_html=True,
         )
         st.markdown(
-            '<div class="warn"><b>Safety note:</b> Validation testing still had 36 missed suspicious cases; always verify against the full 3D scan.</div>',
+            '<div class="warn"><b>Calibration note:</b> 0.7737 ROC-AUC &bull; 36 false negatives on LIDC-IDRI validation; confirm with full 3D DICOM.</div>',
             unsafe_allow_html=True,
         )
         doc_html = build_doctor_report(
             input_img, unet_overlay, overlay_v2, overlay_v3,
-            count_labels[pred_idx], float(cal_probs[pred_idx] * 100),
+            count_labels[pred_idx], float(probs[pred_idx] * 100), float(cal_probs[pred_idx] * 100),
             (malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None),
+            (float(malig_probs[malig_idx] * 100) if ran_v3 and malig_probs is not None else 0.0),
             (float(cal_malig_probs[malig_idx] * 100) if ran_v3 and cal_malig_probs is not None else 0.0),
-            cam_method, cam_diag_v2, reasons, flags,
+            cam_method, layer_choice, cam_diag_v2, reasons, flags,
         )
         st.download_button("Download Clinician Report (HTML/PDF)", doc_html.encode("utf-8"), "nodullens_doctor_report.html", "text/html", use_container_width=True)
