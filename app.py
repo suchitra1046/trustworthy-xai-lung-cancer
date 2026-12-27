@@ -113,7 +113,7 @@ class UNet(nn.Module):
 @st.cache_resource
 def load_models():
     if not os.path.exists(V2_PATH):
-        with st.spinner("Downloading v2 nodule-count weights..."):
+        with st.spinner("Downloading nodule-count weights..."):
             urllib.request.urlretrieve(V2_URL, V2_PATH)
     m2 = models.resnet18(weights=None)
     m2.fc = nn.Sequential(nn.Dropout(0.4), nn.Linear(m2.fc.in_features, 3))
@@ -261,11 +261,11 @@ def analyze_cam_region(cam_map, unet_mask):
     my, mx = np.unravel_index(np.argmax(cam_map), cam_map.shape)
     ny, nx = my / float(IMG_SIZE), mx / float(IMG_SIZE)
     if 0.35 <= nx <= 0.65 and 0.35 <= ny <= 0.65:
-        zone = "central mediastinum/hilum"
+        zone = "central chest / airway area"
     elif nx < 0.25 or nx > 0.75 or ny < 0.22 or ny > 0.82:
-        zone = "peripheral chest wall/rib border"
+        zone = "outer rib / chest-wall edge"
     else:
-        zone = "mid-lung parenchyma"
+        zone = "lung field"
     in_contour = bool(unet_mask is not None and unet_mask.any() and unet_mask[my, mx])
     iou = None
     if unet_mask is not None and unet_mask.any():
@@ -277,51 +277,53 @@ def analyze_cam_region(cam_map, unet_mask):
 
 def build_clinician_reasons(
     pred_idx, probs, cal_probs, ran_v3, malig_idx, malig_probs, cal_malig_probs,
-    unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method, layer_choice,
+    unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method,
 ):
     reasons = []
-    sorted_idx = np.argsort(cal_probs)[::-1]
-    margin_v2 = float((cal_probs[sorted_idx[0]] - cal_probs[sorted_idx[1]]) * 100.0)
+    order = np.argsort(cal_probs)[::-1]
+    gap_count = float((cal_probs[order[0]] - cal_probs[order[1]]) * 100.0)
+    count_certainty = "clear preference" if gap_count >= 20 else "close call"
     reasons.append(
-        f"<b>Count reasoning (v2):</b> Chose <i>{count_labels[pred_idx]}</i> with a {margin_v2:.1f} pt "
-        f"margin over <i>{count_labels[sorted_idx[1]]}</i> (softened {cal_probs[pred_idx]*100:.1f}% vs. "
-        f"{cal_probs[sorted_idx[1]]*100:.1f}%). Because v2 is a whole-slice ResNet-18, slice texture and "
-        f"vessel density strongly affect its count."
+        f"<b>Spot-count reading:</b> Leans toward <i>{count_labels[pred_idx]}</i> ({count_certainty} over "
+        f"<i>{count_labels[order[1]]}</i> by {gap_count:.1f} percentage points). Because this check looks at "
+        f"the whole slice rather than measuring spots, vessel shadows and slice thickness can sway it."
     )
 
     if ran_v3 and malig_idx is not None and cal_malig_probs is not None:
-        gap_v3 = abs(float(cal_malig_probs[1] - cal_malig_probs[0])) * 100.0
-        strength = "clear separation" if gap_v3 >= 25 else "narrow/borderline separation"
+        gap_susp = abs(float(cal_malig_probs[1] - cal_malig_probs[0])) * 100.0
+        strength = "stronger match" if gap_susp >= 25 else "borderline match"
         reasons.append(
-            f"<b>Suspicion reasoning (v3):</b> Scored <i>{malig_labels[malig_idx]}</i> ({strength}, "
-            f"{gap_v3:.1f} pt gap). This reflects LIDC-IDRI rating similarity—not histology—and carries "
-            f"36 validation false negatives (0.7737 ROC-AUC)."
+            f"<b>Suspicion reading:</b> Pattern resembles <i>{malig_labels[malig_idx]}</i> ({strength}, "
+            f"{gap_susp:.1f}-point gap). This is a similarity check against past scan ratings—not pathology—and "
+            f"known misses mean a low score cannot clear a patient."
         )
     else:
-        reasons.append("<b>Suspicion reasoning (v3):</b> Skipped because 0 nodules were estimated and force-run was off.")
+        reasons.append(
+            "<b>Suspicion reading:</b> Not run because no spot was estimated on this slice and extra checking was off."
+        )
 
     if unet_px > 0:
         reasons.append(
-            f"<b>Contour evidence (U-Net):</b> Segmented {unet_px} pixels (peak prob {unet_max_p:.2f}), "
-            f"providing a spatial anchor for the candidate region."
+            f"<b>Outline check:</b> Highlighted a <b>{unet_px}-pixel</b> region (peak strength {unet_max_p:.2f}), "
+            f"giving the team a concrete spot to verify on adjacent slices."
         )
     else:
         reasons.append(
-            f"<b>Contour evidence (U-Net):</b> 0 pixels crossed 0.50 (peak prob {unet_max_p:.2f}). "
-            f"Either no discrete nodule sits on this cut, the lesion is sub-threshold/off-window, or the "
-            f"2D segmentation missed it—forcing escalation."
+            f"<b>Outline check:</b> No clear border crossed the cutoff (peak strength {unet_max_p:.2f}). "
+            f"Either the slice has no visible spot, the spot is faint or cut off by windowing, or it sits on a "
+            f"neighboring slice—so a human read is required."
         )
 
-    loc_note = (
-        f"{cam_method} on {layer_choice} peaks in <b>{cam_diag_v2['zone']}</b> "
-        f"({'inside U-Net contour' if cam_diag_v2['in_contour'] else 'outside U-Net contour'})."
+    loc = (
+        f"The {cam_method} shading is strongest in the <b>{cam_diag_v2['zone']}</b> "
+        f"({'inside the green outline' if cam_diag_v2['in_contour'] else 'outside the green outline'})."
     )
     if cam_diag_v3 is not None:
-        loc_note += (
-            f" v3 context peaks in <b>{cam_diag_v3['zone']}</b> "
-            f"({'inside contour' if cam_diag_v3['in_contour'] else 'outside contour'})."
+        loc += (
+            f" The suspicion shading peaks in the <b>{cam_diag_v3['zone']}</b> "
+            f"({'inside the outline' if cam_diag_v3['in_contour'] else 'outside the outline'})."
         )
-    reasons.append(f"<b>Heatmap attribution check:</b> {loc_note}")
+    reasons.append(f"<b>Where the shading landed:</b> {loc}")
     return reasons
 
 
@@ -335,211 +337,225 @@ def img_to_b64(img_obj):
 
 
 def render_holographic_lungs(dimmed: bool):
-    opacity = "0.24" if dimmed else "0.98"
+    opacity = "0.22" if dimmed else "0.98"
     components.html(
         f"""
         <!DOCTYPE html>
         <html>
         <head><style>html,body{{margin:0;padding:0;overflow:hidden;background:transparent;width:100%;height:100%;}}</style></head>
         <body>
+          <canvas id="local-stage" style="display:none;width:100%;height:100%;"></canvas>
           <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
           <script>
             (function () {{
-              const hostDoc = window.parent ? window.parent.document : document;
-              const hostWin = window.parent || window;
-              let canvas = hostDoc.getElementById('lung-holo-bg');
+              let hostDoc = null, hostWin = window, canvas = null, target = 'parent';
+              try {{
+                if (window.parent && window.parent.document) {{
+                  hostDoc = window.parent.document;
+                  hostWin = window.parent;
+                  canvas = hostDoc.getElementById('lung-holo-bg');
+                  if (!canvas) {{
+                    canvas = hostDoc.createElement('canvas');
+                    canvas.id = 'lung-holo-bg';
+                    canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;background:#070812;transition:opacity 0.35s ease;';
+                    hostDoc.body.prepend(canvas);
+                  }}
+                }}
+              }} catch (err) {{
+                target = 'local';
+              }}
+
               if (!canvas) {{
-                canvas = hostDoc.createElement('canvas');
-                canvas.id = 'lung-holo-bg';
-                canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:0;pointer-events:none;background:#070811;transition:opacity 0.35s ease;';
-                hostDoc.body.prepend(canvas);
+                target = 'local';
+                canvas = document.getElementById('local-stage');
+                canvas.style.display = 'block';
               }}
               canvas.style.opacity = '{opacity}';
+
               if (hostWin.__lungHoloStop) hostWin.__lungHoloStop();
 
               const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true, alpha: true }});
-              renderer.setClearColor(0x070811, 1);
+              renderer.setClearColor(0x070812, 1);
+              const getSize = () => target === 'parent'
+                ? [hostWin.innerWidth || window.innerWidth, hostWin.innerHeight || window.innerHeight]
+                : [window.innerWidth || 900, window.innerHeight || 480];
+              const [w0, h0] = getSize();
               renderer.setPixelRatio(Math.min(hostWin.devicePixelRatio || 1, 2));
-              renderer.setSize(hostWin.innerWidth, hostWin.innerHeight);
+              renderer.setSize(w0, h0);
 
               const scene = new THREE.Scene();
-              const camera = new THREE.PerspectiveCamera(35, hostWin.innerWidth / hostWin.innerHeight, 0.1, 100);
-              camera.position.set(0, 0.25, 7.9);
+              const camera = new THREE.PerspectiveCamera(34, w0 / Math.max(h0, 1), 0.1, 100);
+              camera.position.set(0, 0.25, 8.2);
 
               const root = new THREE.Group();
-              root.position.set(0, -0.32, 0);
+              root.position.set(0, -0.35, 0);
               scene.add(root);
 
-              // Translucent holographic shell + subtle wireframe + glowing inner branches
-              const shellMat = new THREE.ShaderMaterial({{
-                transparent: true,
-                depthWrite: false,
-                blending: THREE.AdditiveBlending,
-                side: THREE.DoubleSide,
-                uniforms: {{
-                  uColorCore: {{ value: new THREE.Color(0x6d28d9) }},
-                  uColorRim:  {{ value: new THREE.Color(0xc4b5fd) }},
-                  uOpacity:   {{ value: 0.42 }}
-                }},
-                vertexShader: `
-                  varying vec3 vNormal;
-                  varying vec3 vViewDir;
-                  void main() {{
-                    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-                    vNormal = normalize(normalMatrix * normal);
-                    vViewDir = normalize(-mvPos.xyz);
-                    gl_Position = projectionMatrix * mvPos;
-                  }}
-                `,
-                fragmentShader: `
-                  uniform vec3 uColorCore;
-                  uniform vec3 uColorRim;
-                  uniform float uOpacity;
-                  varying vec3 vNormal;
-                  varying vec3 vViewDir;
-                  void main() {{
-                    float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 2.1);
-                    vec3 col = mix(uColorCore, uColorRim, fresnel);
-                    float alpha = clamp(0.10 + fresnel * 0.68, 0.0, 0.85) * uOpacity;
-                    gl_FragColor = vec4(col, alpha);
-                  }}
-                `
+              const shellMat = new THREE.MeshBasicMaterial({{
+                color: 0x6d28d9, transparent: true, opacity: 0.18,
+                side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false
               }});
-
-              const meshNetMat = new THREE.MeshBasicMaterial({{
-                color: 0xa78bfa,
-                wireframe: true,
-                transparent: true,
-                opacity: 0.16,
-                blending: THREE.AdditiveBlending,
-                depthWrite: false
+              const rimWireMat = new THREE.MeshBasicMaterial({{
+                color: 0xa78bfa, wireframe: true, transparent: true, opacity: 0.22,
+                blending: THREE.AdditiveBlending, depthWrite: false
               }});
-
               const airwayMat = new THREE.MeshBasicMaterial({{
-                color: 0xe9d5ff,
-                transparent: true,
-                opacity: 0.90,
-                blending: THREE.AdditiveBlending,
-                depthWrite: false
+                color: 0xe9d5ff, transparent: true, opacity: 0.92,
+                blending: THREE.AdditiveBlending, depthWrite: false
+              }});
+              const tracheaMat = new THREE.MeshBasicMaterial({{
+                color: 0xc4b5fd, transparent: true, opacity: 0.78,
+                blending: THREE.AdditiveBlending, depthWrite: false
               }});
 
-              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.25, 24, 16, true), meshNetMat);
-              trachea.position.y = 1.42;
+              // Ribbed trachea
+              const trachea = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 2.1, 20, 12, true), rimWireMat);
+              trachea.position.y = 1.48;
               root.add(trachea);
               for (let i = 0; i < 14; i++) {{
-                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.017, 6, 24), airwayMat);
+                const ring = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.018, 6, 22), tracheaMat);
                 ring.rotation.x = Math.PI / 2;
-                ring.position.y = 0.42 + i * 0.15;
+                ring.position.y = 0.50 + i * 0.145;
                 root.add(ring);
               }}
 
-              const sparkPositions = [];
+              const sparkPts = [];
               const nodes = [];
-              function addBranch(pts, r, hasNode) {{
+              function addBranch(pts, r, hasTip) {{
                 const curve = new THREE.CatmullRomCurve3(pts);
                 root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 22, r, 10, false), airwayMat));
-                for (let s = 0.25; s <= 1.0; s += 0.25) {{
-                  const p = curve.getPoint(s);
-                  sparkPositions.push(p.x, p.y, p.z);
+                for (let k = 0.2; k <= 1.0; k += 0.16) {{
+                  const p = curve.getPoint(k);
+                  sparkPts.push(p.x, p.y, p.z);
                 }}
-                if (hasNode) {{
+                if (hasTip) {{
                   const tip = pts[pts.length - 1];
-                  const dot = new THREE.Mesh(new THREE.SphereGeometry(r * 2.2, 10, 10), airwayMat.clone());
+                  const dot = new THREE.Mesh(new THREE.SphereGeometry(r * 2.1, 10, 10), airwayMat.clone());
                   dot.position.copy(tip);
                   root.add(dot);
                   nodes.push(dot);
                 }}
               }}
 
-              function buildLung(side) {{
+              function buildLobe(side) {{
                 const isLeft = side === -1;
-                const geo = new THREE.SphereGeometry(1.58, 52, 42);
+                const geo = new THREE.SphereGeometry(1.56, 48, 40);
                 const pos = geo.attributes.position;
                 for (let i = 0; i < pos.count; i++) {{
                   let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-                  y *= 1.58;
-                  const t = (y + 2.45) / 4.9;
-                  const taper = 0.46 + (1 - t) * 0.72;
+                  y *= 1.56;
+                  const t = (y + 2.43) / 4.86;
+                  const taper = 0.45 + (1 - t) * 0.72;
                   x *= (isLeft ? 0.80 : 0.90) * taper;
                   z *= 0.72 * taper;
                   if (y < -1.25) y = -1.25 + (y + 1.25) * 0.34;
-                  if (x * side < 0 && y < 0.4 && y > -1.5) x += side * 0.32 * Math.sin(((y + 1.5) / 1.9) * Math.PI);
+                  if (x * side < 0 && y < 0.4 && y > -1.5) {{
+                    x += side * 0.34 * Math.sin(((y + 1.5) / 1.9) * Math.PI);
+                  }}
                   pos.setXYZ(i, x, y, z);
                 }}
                 geo.computeVertexNormals();
+
                 const lobe = new THREE.Group();
-                lobe.add(new THREE.Mesh(geo, shellMat), new THREE.Mesh(geo, meshNetMat));
-                lobe.position.set(side * 1.50, -0.40, 0);
+                lobe.add(new THREE.Mesh(geo, shellMat), new THREE.Mesh(geo, rimWireMat));
+                lobe.position.set(side * 1.48, -0.40, 0);
                 root.add(lobe);
 
-                addBranch([new THREE.Vector3(0, 0.25, 0), new THREE.Vector3(side * 0.58, -0.06, 0.02), new THREE.Vector3(side * 1.14, -0.36, 0), new THREE.Vector3(side * 1.50, -0.88, -0.05)], 0.11, false);
-                addBranch([new THREE.Vector3(side * 0.86, -0.20, 0.02), new THREE.Vector3(side * 1.20, 0.34, 0.08), new THREE.Vector3(side * 1.45, 0.84, 0.02)], 0.055, true);
-                addBranch([new THREE.Vector3(side * 1.14, -0.36, 0), new THREE.Vector3(side * 1.84, -0.32, 0.10), new THREE.Vector3(side * 2.28, -0.46, 0.02)], 0.048, true);
-                addBranch([new THREE.Vector3(side * 1.46, -0.82, -0.04), new THREE.Vector3(side * 1.90, -1.34, 0.06), new THREE.Vector3(side * 2.16, -1.84, -0.02)], 0.044, true);
-                addBranch([new THREE.Vector3(side * 1.46, -0.82, -0.04), new THREE.Vector3(side * 1.18, -1.52, 0.12), new THREE.Vector3(side * 1.02, -2.02, 0.05)], 0.040, true);
+                // Primary + secondary + peripheral bronchial tree
+                addBranch([new THREE.Vector3(0, 0.32, 0), new THREE.Vector3(side * 0.56, 0.0, 0.02), new THREE.Vector3(side * 1.12, -0.34, 0.0), new THREE.Vector3(side * 1.48, -0.88, -0.05)], 0.115, false);
+                addBranch([new THREE.Vector3(side * 0.82, -0.18, 0.02), new THREE.Vector3(side * 1.18, 0.36, 0.10), new THREE.Vector3(side * 1.44, 0.96, 0.04)], 0.058, true);
+                addBranch([new THREE.Vector3(side * 1.18, 0.36, 0.10), new THREE.Vector3(side * 1.68, 0.52, -0.08), new THREE.Vector3(side * 2.02, 0.25, 0.04)], 0.032, true);
+                addBranch([new THREE.Vector3(side * 1.12, -0.34, 0.0), new THREE.Vector3(side * 1.84, -0.28, 0.12), new THREE.Vector3(side * 2.34, -0.44, 0.02)], 0.052, true);
+                addBranch([new THREE.Vector3(side * 1.84, -0.28, 0.12), new THREE.Vector3(side * 2.15, 0.18, -0.06), new THREE.Vector3(side * 2.45, 0.04, 0.05)], 0.028, true);
+                addBranch([new THREE.Vector3(side * 1.46, -0.82, -0.04), new THREE.Vector3(side * 1.92, -1.36, 0.08), new THREE.Vector3(side * 2.22, -1.92, -0.02)], 0.046, true);
+                addBranch([new THREE.Vector3(side * 1.46, -0.82, -0.04), new THREE.Vector3(side * 1.16, -1.56, 0.14), new THREE.Vector3(side * 0.96, -2.14, 0.05)], 0.042, true);
               }}
-              buildLung(-1); buildLung(1);
+              buildLobe(-1); buildLobe(1);
 
-              const sparkGeo = new THREE.BufferGeometry();
-              sparkGeo.setAttribute('position', new THREE.Float32BufferAttribute(sparkPositions, 3));
-              const sparks = new THREE.Points(sparkGeo, new THREE.PointsMaterial({{
-                color: 0xf5f3ff, size: 0.085, transparent: true, opacity: 0.9,
+              // Scatter glowing alveolar specks inside both lobes
+              for (let l = 0; l < 2; l++) {{
+                const side = l === 0 ? -1 : 1;
+                for (let i = 0; i < 95; i++) {{
+                  const ang = i * 2.39996;
+                  const rad = 0.25 + (i / 95) * 1.15;
+                  const px = side * 1.48 + Math.cos(ang) * rad * 0.72;
+                  const py = -0.40 + (((i % 19) / 18) - 0.5) * 3.1;
+                  const pz = Math.sin(ang) * rad * 0.55;
+                  sparkPts.push(px, py, pz);
+                }}
+              }}
+
+              const pGeo = new THREE.BufferGeometry();
+              pGeo.setAttribute('position', new THREE.Float32BufferAttribute(sparkPts, 3));
+              root.add(new THREE.Points(pGeo, new THREE.PointsMaterial({{
+                color: 0xf5f3ff, size: 0.085, transparent: true, opacity: 0.92,
                 blending: THREE.AdditiveBlending, depthWrite: false
-              }}));
-              root.add(sparks);
+              }})));
 
-              const onResize = () => {{ camera.aspect = hostWin.innerWidth / hostWin.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(hostWin.innerWidth, hostWin.innerHeight); }};
+              const onResize = () => {{
+                const [w, h] = getSize();
+                camera.aspect = w / Math.max(h, 1);
+                camera.updateProjectionMatrix();
+                renderer.setSize(w, h);
+              }};
               hostWin.addEventListener('resize', onResize);
+
               let rafId = 0;
               const clock = new THREE.Clock();
               const animate = () => {{
                 rafId = hostWin.requestAnimationFrame(animate);
                 const t = clock.getElapsedTime();
-                root.rotation.y = Math.sin(t * 0.35) * 0.55;
-                const b = 1.0 + Math.sin(t * 1.3) * 0.02;
-                root.scale.set(b, b, b);
-                nodes.forEach((n, i) => {{ n.material.opacity = 0.55 + 0.45 * Math.sin(t * 2.5 + i * 1.2); }});
+                // Full continuous rotation around vertical axis
+                root.rotation.y = t * 0.28;
+                const breath = 1.0 + Math.sin(t * 1.25) * 0.02;
+                root.scale.set(breath, breath, breath);
+                nodes.forEach((n, i) => {{ n.material.opacity = 0.55 + 0.45 * Math.sin(t * 2.4 + i * 1.1); }});
                 renderer.render(scene, camera);
               }};
               animate();
-              hostWin.__lungHoloStop = () => {{ hostWin.cancelAnimationFrame(rafId); hostWin.removeEventListener('resize', onResize); renderer.dispose(); }};
+
+              hostWin.__lungHoloStop = () => {{
+                hostWin.cancelAnimationFrame(rafId);
+                hostWin.removeEventListener('resize', onResize);
+                renderer.dispose();
+              }};
             }})();
           </script>
         </body>
         </html>
         """,
-        height=0,
-        width=0,
+        height=(220 if dimmed else 460),
+        scrolling=False,
     )
 
 
 def build_doctor_report(
     input_img, unet_overlay, overlay_v2, overlay_v3,
-    count_label, raw_v2, cal_v2, malig_label, raw_v3, cal_v3,
-    cam_method, layer_choice, cam_diag_v2, reasons, flags,
+    count_label, prob_v2, malig_label, prob_v3,
+    cam_method, cam_diag_v2, reasons, flags,
 ):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     cards = [f'<div class="card"><img src="data:image/png;base64,{img_to_b64(input_img)}"><p>Single Axial Slice</p></div>']
     if unet_overlay is not None:
-        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(unet_overlay)}"><p>U-Net Contour</p></div>')
-    cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v2)}"><p>{cam_method} (v2)</p></div>')
+        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(unet_overlay)}"><p>Green Outline</p></div>')
+    cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v2)}"><p>{cam_method} (Count)</p></div>')
     if overlay_v3 is not None:
-        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v3)}"><p>{cam_method} (v3)</p></div>')
+        cards.append(f'<div class="card"><img src="data:image/png;base64,{img_to_b64(overlay_v3)}"><p>{cam_method} (Suspicion)</p></div>')
     reasons_li = "".join(f"<li>{r}</li>" for r in reasons)
-    iou_str = f"{cam_diag_v2['iou']*100:.1f}%" if cam_diag_v2["iou"] is not None else "N/A"
+    overlap_str = f"{cam_diag_v2['iou']*100:.1f}%" if cam_diag_v2["iou"] is not None else "No outline on slice"
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>NodulLens Clinician Note</title>
 <style>body{{font-family:sans-serif;max-width:960px;margin:24px auto;padding:0 20px;color:#111827;}}
 .grid{{display:flex;gap:12px;flex-wrap:wrap;}}.card{{flex:1;min-width:190px;border:1px solid #d1d5db;border-radius:6px;padding:8px;text-align:center;}}
 .card img{{width:100%;border-radius:4px;}}.box{{background:#f9fafb;border:1px solid #d1d5db;border-radius:6px;padding:14px;margin-top:14px;}}
 @media print{{.no-print{{display:none;}}}}</style></head><body>
 <button class="no-print" onclick="window.print()" style="float:right;padding:8px 14px;">Print / Save PDF</button>
-<h2>Clinician Note — {APP_TITLE}</h2><p style="color:#4b5563;font-size:13px;">Generated {ts} &bull; {cam_method} ({layer_choice}) &bull; IoU: {iou_str}</p>
+<h2>Clinician Note — {APP_TITLE}</h2><p style="color:#4b5563;font-size:13px;">Generated {ts} &bull; Shading: {cam_method} &bull; Outline overlap: {overlap_str}</p>
 <div class="grid">{''.join(cards)}</div>
 <div class="box">
-  <p><b>Summary:</b> {count_label} (raw {raw_v2:.1f}%, softened {cal_v2:.1f}%) &bull; Suspicion: {malig_label or 'Not run'} (raw {raw_v3:.1f}%, softened {cal_v3:.1f}%)</p>
+  <p><b>Summary:</b> {count_label} ({prob_v2:.1f}%) &bull; Suspicion: {malig_label or 'Not run'}{f' ({prob_v3:.1f}%)' if malig_label else ''}</p>
   <ul>{reasons_li}</ul>
   {f"<p><b>Flags:</b> {' '.join(flags)}</p>" if flags else ""}
-  <p><b>Required action:</b> Correlate with full 3D DICOM study, prior scans, and clinical guidelines.</p>
+  <p><b>Next step:</b> Review the full 3D scan, prior comparisons, and local clinical guidelines before acting.</p>
 </div></body></html>"""
 
 
@@ -562,8 +578,10 @@ st.markdown(
     <style>
     .stApp,[data-testid="stAppViewContainer"],[data-testid="stHeader"]{background:transparent!important;color:#e2e8f0;}
     .block-container{padding-top:1rem;max-width:1360px;position:relative;z-index:2;}
-    .topbar{display:flex;justify-content:space-between;align-items:center;padding-bottom:10px;margin-bottom:14px;border-bottom:1px solid #2b213a;}
-    .brand{font-size:17px;font-weight:600;color:#f5f3ff;}.brand span{font-size:13px;color:#a78bfa;margin-left:10px;font-weight:400;}
+    .topbar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid #2b213a;}
+    .brand{grid-column:2;text-align:center;font-size:20px;font-weight:600;color:#f5f3ff;}
+    .brand span{display:block;font-size:12.5px;color:#a78bfa;font-weight:400;margin-top:2px;}
+    .pill-wrap{grid-column:3;justify-self:end;}
     .pill{font-size:11px;color:#c4b5fd;border:1px solid #4c1d95;border-radius:999px;padding:4px 10px;background:rgba(15,11,26,0.85);}
     .panel{background:rgba(12,12,22,0.78);backdrop-filter:blur(8px);border:1px solid #2a243b;border-radius:10px;padding:14px 16px;margin-bottom:12px;}
     .label{font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:#a78bfa;margin-bottom:4px;}
@@ -578,7 +596,7 @@ st.markdown(
 )
 
 st.markdown(
-    f'<div class="topbar"><div class="brand">{APP_TITLE}<span>{APP_SUBTITLE}</span></div><div class="pill">Research Prototype &bull; Single-Slice Upload</div></div>',
+    f'<div class="topbar"><div class="brand">{APP_TITLE}<span>{APP_SUBTITLE}</span></div><div class="pill-wrap"><div class="pill">Research Prototype &bull; Single-Slice Upload</div></div></div>',
     unsafe_allow_html=True,
 )
 
@@ -586,38 +604,38 @@ model_v2, model_v3, model_unet = load_models()
 
 uploaded = st.file_uploader("Upload one 2D axial lung CT slice (PNG or JPG)", type=["png", "jpg", "jpeg"])
 input_img = Image.open(uploaded).convert("RGB") if uploaded is not None else None
-render_holographic_lungs(dimmed=(input_img is not None))
 
 if input_img is None:
-    l_col, c_col, r_col = st.columns([1.0, 1.35, 1.0], gap="large")
+    l_col, c_col, r_col = st.columns([1.0, 1.45, 1.0], gap="large")
     with l_col:
         st.markdown(
             f"""
             <div class="panel">
                 <div class="label">Pipeline Status</div>
-                <div class="status-row"><span>U-Net Contour</span><span class="badge">{'READY' if model_unet else 'FALLBACK'}</span></div>
-                <div class="status-row"><span>v2 Nodule Count</span><span class="badge">READY</span></div>
-                <div class="status-row"><span>v3 Suspicion</span><span class="badge">{'READY' if model_v3 else 'OFF'}</span></div>
-                <div class="status-row"><span>Grad-CAM Context</span><span class="badge">READY</span></div>
+                <div class="status-row"><span>Outline Check</span><span class="badge">{'READY' if model_unet else 'OFF'}</span></div>
+                <div class="status-row"><span>Spot Count</span><span class="badge">READY</span></div>
+                <div class="status-row"><span>Suspicion Check</span><span class="badge">{'READY' if model_v3 else 'OFF'}</span></div>
+                <div class="status-row"><span>Shading Map</span><span class="badge">READY</span></div>
             </div>
             <div class="panel">
-                <div class="label">Calibration &amp; Limits</div>
+                <div class="label">Known Guardrails</div>
                 <div style="font-size:13px;color:#cbd5e1;line-height:1.55;">
-                    Baseline: <b>0.7737 ROC-AUC</b> &bull; <b>36 FN</b><br>
-                    Resolution: <b>384×384</b> &bull; Layer: <b>layer3</b><br>
-                    Heatmaps are secondary context, not borders.
+                    Missed cancers remain possible on validation (36 misses).<br>
+                    Slice size: <b>384×384</b> &bull; Detail pass: <b>mid-level</b><br>
+                    Color shading is context, not a tumor border.
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
     with c_col:
+        render_holographic_lungs(dimmed=False)
         st.markdown(
             """
-            <div class="panel" style="margin-top:26vh;text-align:center;">
+            <div class="panel" style="text-align:center;">
                 <div class="label">Idle Workstation</div>
-                <div class="title">Upload a CT slice to inspect contours &amp; audit</div>
-                <div style="font-size:12.5px;color:#94a3b8;">Rotating holographic lungs in backdrop; panels dim once uploaded.</div>
+                <div class="title">Upload a CT slice to inspect outlines &amp; notes</div>
+                <div style="font-size:12.5px;color:#94a3b8;">Rotating holographic lung preview; panels dim once uploaded.</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -627,17 +645,19 @@ if input_img is None:
             """
             <div class="panel">
                 <div class="label">Clinician Audit &amp; Report (Preview)</div>
-                <div style="font-size:13px;color:#cbd5e1;">Model reasoning, contour/heatmap checks, IoU overlap, and 3D DICOM follow-up.</div>
+                <div style="font-size:13px;color:#cbd5e1;">Plain-language reasoning, outline vs. shading checks, and 3D scan follow-up.</div>
             </div>
             <div class="panel">
                 <div class="label">Patient View &amp; Report (Preview)</div>
-                <div style="font-size:13px;color:#cbd5e1;">Plain-language summary, benign scar context, and questions for your doctor.</div>
+                <div style="font-size:13px;color:#cbd5e1;">Reassuring summary, benign scar context, and questions for your doctor.</div>
             </div>
-            <div class="flag"><b>Human Review Required:</b> Research prototype only; never a standalone diagnosis.</div>
+            <div class="flag"><b>Human Review Required:</b> Research aid only; never a standalone diagnosis.</div>
             """,
             unsafe_allow_html=True,
         )
     st.stop()
+
+render_holographic_lungs(dimmed=True)
 
 preprocess = transforms.Compose([
     transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -648,9 +668,9 @@ preprocess = transforms.Compose([
 left, right = st.columns([1.3, 1.0], gap="large")
 with left:
     c1, c2, c3 = st.columns([1.2, 1.2, 1.0])
-    cam_method = c1.selectbox("Context map", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
-    layer_choice = c2.selectbox("Feature layer", ["layer3 (24x24)", "layer4 (12x12)"], index=0)
-    force_v3 = c3.checkbox("Run v3 even if 0", value=False)
+    cam_method = c1.selectbox("Shading map", ["Grad-CAM++", "LayerCAM", "Grad-CAM"], index=0)
+    layer_choice = c2.selectbox("Detail level", ["layer3 (24x24)", "layer4 (12x12)"], index=0)
+    force_v3 = c3.checkbox("Check suspicion even if 0", value=False)
 
     img_pil = input_img.resize((IMG_SIZE, IMG_SIZE))
     img_np = np.clip(np.array(img_pil, dtype=np.float32) / 255.0, 0.0, 1.0)
@@ -686,20 +706,20 @@ with left:
 
     panels = [("Uploaded Slice", input_img)]
     if unet_overlay is not None:
-        panels.append((f"U-Net Contour ({unet_px} px)" if unet_px > 0 else f"U-Net Contour (max {unet_max_p:.2f})", unet_overlay))
-    panels.append((f"{cam_method} (v2)", overlay_v2))
+        panels.append((f"Green Outline ({unet_px} px)" if unet_px > 0 else f"Green Outline (peak {unet_max_p:.2f})", unet_overlay))
+    panels.append((f"{cam_method} (Count)", overlay_v2))
     if overlay_v3 is not None:
-        panels.append((f"{cam_method} (v3)", overlay_v3))
+        panels.append((f"{cam_method} (Suspicion)", overlay_v3))
     for col, (cap, im) in zip(st.columns(len(panels)), panels):
         col.image(im, caption=cap, use_container_width=True)
 
     st.markdown(
         f"""
         <div class="panel">
-            <div class="label">Heatmap Color Legend (Context Only)</div>
+            <div class="label">Shading Legend (Context Only)</div>
             <div style="font-size:13px;color:#cbd5e1;">
-                <b>Red/Yellow</b> = strongest positive pull toward the model’s guess &bull; <b>Cyan/Blue</b> = low influence.
-                Primary spatial check: <b>green U-Net contour</b> ({f'IoU {cam_diag_v2["iou"]*100:.1f}%, hit={cam_diag_v2["in_contour"]}' if cam_diag_v2["iou"] is not None else 'no contour ≥0.5'}).
+                <b>Red/Yellow</b> = strongest pull toward the current guess &bull; <b>Cyan/Blue</b> = weak influence.
+                Primary border check: <b>green outline</b> ({f'overlap {cam_diag_v2["iou"]*100:.1f}%, peak inside={cam_diag_v2["in_contour"]}' if cam_diag_v2["iou"] is not None else 'no outline on slice'}).
             </div>
         </div>
         """,
@@ -709,19 +729,19 @@ with left:
 with right:
     flags = []
     if unet_px == 0:
-        flags.append("No U-Net contour detected on this slice.")
+        flags.append("No clear outline on this slice.")
     if cal_probs[pred_idx] < 0.60:
-        flags.append("Low confidence on nodule count.")
+        flags.append("Low confidence on spot count.")
     if ran_v3 and cal_malig_probs is not None and cal_malig_probs[malig_idx] < 0.65:
-        flags.append("Borderline suspicion score.")
+        flags.append("Borderline suspicion reading.")
 
     reasons = build_clinician_reasons(
         pred_idx, probs, cal_probs, ran_v3, malig_idx, malig_probs, cal_malig_probs,
-        unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method, layer_choice,
+        unet_px, unet_max_p, cam_diag_v2, cam_diag_v3, cam_method,
     )
 
     malig_text = (
-        f"{malig_labels[malig_idx]} ({malig_probs[malig_idx]*100:.1f}% raw / {cal_malig_probs[malig_idx]*100:.1f}% softened)"
+        f"{malig_labels[malig_idx]} ({cal_malig_probs[malig_idx]*100:.1f}%)"
         if ran_v3 and malig_idx is not None else "Not run on this slice"
     )
     st.markdown(
@@ -729,7 +749,7 @@ with right:
         <div class="panel">
             <div class="label">Slice Triage Output (Not a Diagnosis)</div>
             <div class="title">{count_labels[pred_idx]}</div>
-            <div style="font-size:13px;color:#cbd5e1;">Count: <b>{probs[pred_idx]*100:.1f}% raw</b> ({cal_probs[pred_idx]*100:.1f}% softened)<br>Suspicion: <b>{malig_text}</b></div>
+            <div style="font-size:13px;color:#cbd5e1;">Spot count: <b>{cal_probs[pred_idx]*100:.1f}%</b><br>Suspicion: <b>{malig_text}</b></div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -750,24 +770,26 @@ with right:
 
     with t_doc:
         for i, name in enumerate(count_labels):
-            st.progress(float(probs[i]), text=f"{name}: {probs[i]*100:.1f}% raw | {cal_probs[i]*100:.1f}% softened")
-        if ran_v3 and malig_probs is not None:
+            st.progress(float(cal_probs[i]), text=f"{name}: {cal_probs[i]*100:.1f}%")
+        if ran_v3 and cal_malig_probs is not None:
             for i, name in enumerate(malig_labels):
-                st.progress(float(malig_probs[i]), text=f"{name}: {malig_probs[i]*100:.1f}% raw | {cal_malig_probs[i]*100:.1f}% softened")
+                st.progress(float(cal_malig_probs[i]), text=f"{name}: {cal_malig_probs[i]*100:.1f}%")
 
         st.markdown(
-            '<div class="panel"><div class="label">Why the Model Responded This Way</div><ul style="margin:6px 0 0 18px;font-size:13px;line-height:1.55;">'
+            '<div class="panel"><div class="label">Clinical Reasoning</div><ul style="margin:6px 0 0 18px;font-size:13px;line-height:1.55;">'
             + "".join(f"<li>{r}</li>" for r in reasons)
             + "</ul></div>",
             unsafe_allow_html=True,
         )
-        st.markdown('<div class="warn"><b>Known limits:</b> v3 validation baseline 0.7737 ROC-AUC, 36 false negatives; verify with full 3D DICOM.</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="warn"><b>Safety note:</b> Validation testing still had 36 missed suspicious cases; always verify against the full 3D scan.</div>',
+            unsafe_allow_html=True,
+        )
         doc_html = build_doctor_report(
             input_img, unet_overlay, overlay_v2, overlay_v3,
-            count_labels[pred_idx], float(probs[pred_idx] * 100), float(cal_probs[pred_idx] * 100),
+            count_labels[pred_idx], float(cal_probs[pred_idx] * 100),
             (malig_labels[malig_idx] if ran_v3 and malig_idx is not None else None),
-            (float(malig_probs[malig_idx] * 100) if ran_v3 and malig_probs is not None else 0.0),
             (float(cal_malig_probs[malig_idx] * 100) if ran_v3 and cal_malig_probs is not None else 0.0),
-            cam_method, layer_choice, cam_diag_v2, reasons, flags,
+            cam_method, cam_diag_v2, reasons, flags,
         )
         st.download_button("Download Clinician Report (HTML/PDF)", doc_html.encode("utf-8"), "nodullens_doctor_report.html", "text/html", use_container_width=True)
